@@ -27,6 +27,12 @@ pub struct MailPreview {
     /// Удалось ли разобрать письмо как MIME. При false превью собрано
     /// из сырых байтов (запасной путь) — повод для повторного полного фетча.
     pub parsed: bool,
+    /// Полностью ли MIME-структура уместилась в данных. Для превью NO_TEXT
+    /// это значит: за точкой обрыва не могло остаться необнаруженных текстовых
+    /// частей. Одночастное письмо всегда полное; для multipart проверяется
+    /// наличие в данных закрывающего разделителя. При false данные могли
+    /// оборваться на середине части — повод для полного фетча.
+    pub structure_complete: bool,
 }
 
 /// Разобрать сырое письмо и извлечь поля уведомления.
@@ -48,6 +54,7 @@ pub fn extract(raw: &[u8], preview_chars: usize) -> MailPreview {
             subject: NO_SUBJECT.to_string(),
             preview: truncate_preview(&text, preview_chars),
             parsed: false,
+            structure_complete: false,
         };
     };
 
@@ -69,7 +76,38 @@ pub fn extract(raw: &[u8], preview_chars: usize) -> MailPreview {
         subject,
         preview,
         parsed: true,
+        structure_complete: mime_structure_complete(raw, &msg),
     }
+}
+
+/// Уместилась ли MIME-структура письма целиком в переданные данные.
+///
+/// Одночастное письмо (не multipart) скрытых частей не имеет — структура
+/// всегда полная. Для multipart ищем закрывающий разделитель `--<boundary>--`
+/// с начала строки: данные — префикс письма, и если разделитель в них есть,
+/// все части тоже (после разделителя идёт не часть, а эпилог). Параметр
+/// boundary отсутствует или разделителя нет — структура могла оборваться
+/// на середине части; консервативно считаем неполной.
+fn mime_structure_complete(raw: &[u8], msg: &ParsedMail) -> bool {
+    if !msg.ctype.mimetype.as_str().starts_with("multipart/") {
+        return true;
+    }
+    match msg.ctype.params.get("boundary") {
+        Some(boundary) => line_contains(raw, &format!("--{boundary}--")),
+        None => false,
+    }
+}
+
+/// Есть ли в данных `needle` с начала строки (в самом начале или сразу
+/// после «\n»/«\r»).
+fn line_contains(raw: &[u8], needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() || raw.len() < needle.len() {
+        return false;
+    }
+    raw.windows(needle.len()).enumerate().any(|(pos, window)| {
+        window == needle && (pos == 0 || matches!(raw[pos - 1], b'\n' | b'\r'))
+    })
 }
 
 /// Отформатировать отправителя для отображения.
@@ -264,5 +302,48 @@ mod tests {
     fn parsed_flag_for_wellformed_mail() {
         let preview = extract(b"From: a@example.com\r\n\r\nbody\r\n", 300);
         assert!(preview.parsed);
+    }
+
+    #[test]
+    fn structure_complete_for_single_part_messages() {
+        // Одночастное письмо скрытых частей не имеет — структура полная
+        // при любой длине (в т.ч. для обрезанного partial-фетчем большого
+        // PDF: фолбэк на полный фетч ему не нужен).
+        let raw = b"From: a@example.com\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.4....";
+        let preview = extract(raw, 300);
+        assert!(preview.parsed);
+        assert!(preview.structure_complete);
+        // Обычный text/plain — тоже полная структура.
+        let raw = b"From: a@example.com\r\n\r\nplain text\r\n";
+        assert!(extract(raw, 300).structure_complete);
+    }
+
+    #[test]
+    fn structure_complete_multipart_with_closing_boundary() {
+        // Все части multipart (включая закрывающий разделитель) уместилась
+        // в данных — за точкой обрыва ничего не скрыто.
+        let raw = b"From: a@example.com\r\nContent-Type: multipart/mixed; boundary=BB\r\n\r\n--BB\r\nContent-Type: application/pdf\r\n\r\n%PDF\r\n--BB--\r\n";
+        let preview = extract(raw, 300);
+        assert!(preview.parsed);
+        assert!(preview.structure_complete);
+    }
+
+    #[test]
+    fn structure_incomplete_when_multipart_cut_before_closing() {
+        // Данные обрываются до закрывающего разделителя: текстовая часть
+        // могла остаться за точкой обрыва — сигнал для полного фетча.
+        let raw = b"From: a@example.com\r\nContent-Type: multipart/mixed; boundary=BB\r\n\r\n--BB\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=x.pdf\r\n\r\n%PDF-1.4 cut off mid-part....";
+        let preview = extract(raw, 300);
+        assert_eq!(preview.preview, NO_TEXT);
+        assert!(!preview.structure_complete);
+    }
+
+    #[test]
+    fn structure_incomplete_without_boundary_parameter() {
+        // Битый multipart без параметра boundary: проверить нельзя —
+        // консервативно считаем структуру неполной.
+        let raw = b"From: a@example.com\r\nContent-Type: multipart/mixed\r\n\r\nbroken data\r\n";
+        let preview = extract(raw, 300);
+        assert!(!preview.structure_complete);
     }
 }

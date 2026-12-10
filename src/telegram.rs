@@ -27,7 +27,13 @@ enum CallError {
     /// Сетевая/транспортная ошибка — имеет смысл повторить.
     Transport(anyhow::Error),
     /// Сервер вернул ошибку с HTTP-статусом.
-    Api { status: u16, description: String },
+    /// `retry_after` — время ожидания в секундах из `parameters.retry_after`
+    /// ответа (бывает у 429): его имеет смысл взять как задержку перед повтором.
+    Api {
+        status: u16,
+        description: String,
+        retry_after: Option<u64>,
+    },
 }
 
 impl CallError {
@@ -45,7 +51,9 @@ impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CallError::Transport(err) => write!(f, "{err:#}"),
-            CallError::Api { status, description } => {
+            CallError::Api {
+                status, description, ..
+            } => {
                 write!(f, "Telegram API: HTTP {status}, {description}")
             }
         }
@@ -105,10 +113,20 @@ impl TelegramClient {
             .and_then(Value::as_str)
             .unwrap_or("неизвестная ошибка")
             .to_string();
+        // Время ожидания из ответа с 429 (parameters.retry_after): может
+        // быть использовано как задержка перед повтором вместо бэк-оффа.
+        let retry_after = value
+            .get("parameters")
+            .and_then(|parameters| parameters.get("retry_after"))
+            .and_then(Value::as_u64);
         if !(200..300).contains(&status)
             || value.get("ok").and_then(Value::as_bool) != Some(true)
         {
-            return Err(CallError::Api { status, description });
+            return Err(CallError::Api {
+                status,
+                description,
+                retry_after,
+            });
         }
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -117,8 +135,11 @@ impl TelegramClient {
     ///
     /// Текст должен быть заранее экранирован вызывающей стороной
     /// (см. [`escape_html`]). При сетевых ошибках, 429 и 5xx выполняется
-    /// до [`SEND_ATTEMPTS`] попыток с бэк-оффом [`SEND_RETRY_DELAYS`];
-    /// при 400 (и прочих ошибках без шанса на успех) — ошибка сразу.
+    /// до [`SEND_ATTEMPTS`] попыток: задержки — [`SEND_RETRY_DELAYS`],
+    /// но при 429 вместо бэк-оффа берётся время ожидания из ответа
+    /// (`parameters.retry_after`), иначе повтор может опередить снятие
+    /// ограничения Telegram и все попытки пропадут зря.
+    /// При 400 (и прочих ошибках без шанса на успех) — ошибка сразу.
     ///
     /// Если все попытки исчерпаны, вызывающая сторона логирует потерю
     /// уведомления: письмо остаётся непрочитанным на сервере IMAP.
@@ -131,8 +152,17 @@ impl TelegramClient {
         let mut last_error = None;
         for attempt in 0..SEND_ATTEMPTS {
             if attempt > 0 {
-                // Бэк-офф между попытками: 2 секунды, затем 5 секунд.
-                tokio::time::sleep(SEND_RETRY_DELAYS[attempt - 1]).await;
+                // Задержка перед повтором: для 429 — retry_after из ответа
+                // Telegram (если поле есть), иначе стандартный бэк-офф
+                // (2 секунды, затем 5 секунд).
+                let delay = match &last_error {
+                    Some(CallError::Api {
+                        retry_after: Some(secs),
+                        ..
+                    }) => Duration::from_secs(*secs),
+                    _ => SEND_RETRY_DELAYS[attempt - 1],
+                };
+                tokio::time::sleep(delay).await;
             }
             match self.call("sendMessage", body.clone()).await {
                 Ok(_) => return Ok(()),
@@ -263,24 +293,106 @@ mod tests {
         assert!(CallError::Transport(anyhow::anyhow!("network")).retryable());
         assert!(CallError::Api {
             status: 429,
-            description: "Too Many Requests".into()
+            description: "Too Many Requests".into(),
+            retry_after: None,
         }
         .retryable());
         assert!(CallError::Api {
             status: 502,
-            description: "Bad Gateway".into()
+            description: "Bad Gateway".into(),
+            retry_after: None,
         }
         .retryable());
         assert!(!CallError::Api {
             status: 400,
-            description: "Bad Request".into()
+            description: "Bad Request".into(),
+            retry_after: None,
         }
         .retryable());
         assert!(!CallError::Api {
             status: 401,
-            description: "Unauthorized".into()
+            description: "Unauthorized".into(),
+            retry_after: None,
         }
         .retryable());
+    }
+
+    /// Запустить мок-сервер Bot API на случайном порту 127.0.0.1: каждый
+    /// запрос отвечает заготовкой (status, reason, body). Возвращает базовый
+    /// URL. Поток с сервером живёт до конца процесса тестов.
+    fn mock_bot_api(status: u16, reason: &str, body: &str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Владеем данными до переезда в поток.
+        let reason = reason.to_string();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                // Читаем запрос (для маленького POST заголовки и тело
+                // обычно приходят одним сегментом).
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\n\
+                     Content-Type: application/json\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn call_extracts_retry_after_from_429_response() {
+        // Мок-ответ Telegram на 429 с parameters.retry_after.
+        let body = r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 7","parameters":{"retry_after":7}}"#;
+        let base = mock_bot_api(429, "Too Many Requests", body);
+        let client = TelegramClient {
+            token: "test-token".to_string(),
+            api_base: base,
+            http: reqwest::Client::new(),
+        };
+        match client.call("sendMessage", json!({})).await {
+            Err(CallError::Api {
+                status,
+                description,
+                retry_after,
+            }) => {
+                assert_eq!(status, 429);
+                assert_eq!(retry_after, Some(7));
+                assert!(description.contains("retry after 7"));
+            }
+            other => panic!("ожидалась Api-ошибка с 429, получено: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn call_without_retry_after_field_returns_none() {
+        // 429 без parameters.retry_after: разбирать нечего — бэк-офф.
+        let body = r#"{"ok":false,"error_code":429,"description":"Too Many Requests"}"#;
+        let base = mock_bot_api(429, "Too Many Requests", body);
+        let client = TelegramClient {
+            token: "test-token".to_string(),
+            api_base: base,
+            http: reqwest::Client::new(),
+        };
+        match client.call("sendMessage", json!({})).await {
+            Err(CallError::Api {
+                status, retry_after, ..
+            }) => {
+                assert_eq!(status, 429);
+                assert_eq!(retry_after, None);
+            }
+            other => panic!("ожидалась Api-ошибка с 429, получено: {other:?}"),
+        }
     }
 
     #[test]

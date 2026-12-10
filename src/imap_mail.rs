@@ -289,10 +289,16 @@ fn check_new_mail(
             }
         };
         let mut preview: MailPreview = render::extract(&raw, preview_chars);
-        // Если письмо обрезано лимитом и текст не разобрался (MIME оборван
-        // на середине части) или разбор упал — фолбэк на полный фетч.
+        // Если разбор упал — фолбэк на полный фетч. Если письмо обрезано
+        // лимитом и текст не нашёлся, но MIME-структура могла оборваться
+        // (скрытые части за точкой обрыва) — тоже фолбэк. Когда структура
+        // точно полная (одночастное письмо или закрывающий разделитель в
+        // данных), NO_TEXT — честный результат (письмо без текста, например
+        // счёт или PDF), и лишний полный фетч не нужен.
         if !preview.parsed
-            || (raw.len() >= PREVIEW_FETCH_LIMIT && preview.preview == render::NO_TEXT)
+            || (raw.len() >= PREVIEW_FETCH_LIMIT
+                && preview.preview == render::NO_TEXT
+                && !preview.structure_complete)
         {
             logging::warn(&format!(
                 "ящик \"{mailbox_name}\": UID {uid}: частичных данных не хватило, \

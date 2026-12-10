@@ -190,10 +190,13 @@ fn acquire_instance_lock() -> TcpListener {
     match TcpListener::bind(("127.0.0.1", INSTANCE_LOCK_PORT)) {
         Ok(listener) => listener,
         Err(error) => {
+            // Порт мог занять не только второй экземпляр демона, но и
+            // постороннее ПО — формулировка не утверждает наверняка.
             logging::error(&format!(
-                "другой экземпляр mailnotify уже запущен: порт {INSTANCE_LOCK_PORT} \
-                 на 127.0.0.1 занят ({error}). Если это ошибка — убедитесь, что процесс \
-                 mailnotify не работает, и повторите запуск."
+                "порт {INSTANCE_LOCK_PORT} на 127.0.0.1 занят ({error}) — возможно, уже \
+                 запущен другой экземпляр mailnotify. Если это ошибка — убедитесь, что \
+                 процесс mailnotify не работает и порт не держит другое ПО, и повторите \
+                 запуск."
             ));
             std::process::exit(2);
         }
@@ -297,15 +300,19 @@ fn format_notification(event: &MailEvent) -> String {
         return build(&subject, &preview);
     }
     // Сначала режем превью (по неэкранированному тексту — не ломаем сущности).
+    // Бюджет обрезки — с запасом +1 на «…», который дописывает truncate_chars:
+    // без запаса чистое сокращение выходит на overflow - 1 символ, и итог
+    // может превысить лимит на 1 символ.
     let overflow = total_len(&subject, &preview) - NOTIFICATION_LIMIT;
-    let preview_cut = preview.chars().count().saturating_sub(overflow);
+    let preview_cut = preview.chars().count().saturating_sub(overflow + 1);
     preview = truncate_chars(&preview, preview_cut);
     if total_len(&subject, &preview) <= NOTIFICATION_LIMIT {
         return build(&subject, &preview);
     }
-    // Всё ещё переполнено (огромные отправитель/тема) — режем тему.
+    // Всё ещё переполнено (огромные отправитель/тема) — режем тему
+    // (так же, с запасом +1 на «…»).
     let overflow = total_len(&subject, &preview) - NOTIFICATION_LIMIT;
-    let subject_cut = subject.chars().count().saturating_sub(overflow);
+    let subject_cut = subject.chars().count().saturating_sub(overflow + 1);
     subject = truncate_chars(&subject, subject_cut);
     if total_len(&subject, &preview) <= NOTIFICATION_LIMIT {
         return build(&subject, &preview);
@@ -614,6 +621,47 @@ mod tests {
         let text = format_notification(&event("Тест", &from, &preview));
         assert!(text.chars().count() <= NOTIFICATION_LIMIT);
         assert!(text.contains('…'));
+    }
+
+    #[test]
+    fn slight_overflow_is_absorbed_by_preview_subject_untouched() {
+        // Итог превышает лимит на 2 символа: обрезка превью с бюджетом
+        // на «…» должна точно покрыть переполнение — тема не тронута.
+        let subject = "S".repeat(3000);
+        let preview = "P".repeat(1052);
+        let text = format_notification(&event(&subject, "a@b.c", &preview));
+        assert!(text.chars().count() <= NOTIFICATION_LIMIT);
+        assert!(
+            text.contains(&subject),
+            "при небольшом переполнении тема не должна обрезаться"
+        );
+        // Превью сокращено на overflow: 1049 символов + «…».
+        assert_eq!(text.chars().filter(|c| *c == 'P').count(), 1049);
+        assert!(text.ends_with('…'));
+    }
+
+    #[test]
+    fn subject_truncation_really_shortens_when_preview_cannot_absorb() {
+        // Пустое превью + огромная тема: превью не может покрыть переполнение,
+        // поэтому шаг обрезки темы должен быть реальным (не no-op: замена
+        // последнего символа на «…» той же длины).
+        let subject = "S".repeat(4095);
+        let text = format_notification(&event(&subject, "a@b.c", ""));
+        assert!(text.chars().count() <= NOTIFICATION_LIMIT);
+        let subject_line = text
+            .lines()
+            .find(|line| line.starts_with("Тема:"))
+            .expect("в уведомлении есть строка темы");
+        let s_count = subject_line.chars().filter(|c| *c == 'S').count();
+        assert!(s_count < 4095, "тема не обрезана: {s_count} символов");
+        assert!(
+            subject_line.ends_with('…'),
+            "обрезанная тема должна заканчиваться на «…»"
+        );
+        // Без висящих сущностей.
+        if let Some(pos) = text.rfind('&') {
+            assert!(text[pos..].contains(';'), "висящая сущность: {text:?}");
+        }
     }
 
     #[test]
