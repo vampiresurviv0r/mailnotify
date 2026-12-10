@@ -1,0 +1,18 @@
+[package]
+name = "mailnotify"
+version = "0.1.0"
+edition = "2021"
+description = "Демон-следилка за почтовым ящиком Mail.ru: уведомления о новых письмах от whitelist-отправителей в Telegram-бота"
+
+[dependencies]
+anyhow = "1"
+html2text = "0.17"
+# Синхронный IMAP-клиент; работает в выделенных потоках (см. src/imap_mail.rs).
+# Версия закреплена точно: 3.x находится в alpha.
+imap = "=3.0.0-alpha.15"
+mailparse = "0.19"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+toml = "1"
