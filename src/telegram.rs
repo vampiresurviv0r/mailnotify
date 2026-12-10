@@ -9,8 +9,20 @@ use serde_json::{json, Value};
 /// Таймаут запросов к Telegram API.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Число попыток sendMessage (первая — немедленная, затем две с бэк-оффом).
+/// Число базовых попыток sendMessage (первая — немедленная, затем две с
+/// бэк-оффом). При устойчивом 429 добавляются [`FLOOD_EXTRA_ATTEMPTS`].
 const SEND_ATTEMPTS: usize = 3;
+/// Дополнительные попытки sendMessage при устойчивом 429 (flood-control
+/// Telegram): если лимит не снялся за базовый бюджет, даём ещё пару шансов
+/// вместо того чтобы терять все попытки сразу (пункт 10 ревью).
+const FLOOD_EXTRA_ATTEMPTS: usize = 2;
+/// Кап ожидания `retry_after` из ответа 429: держим задержку в пределах
+/// общего таймаута уведомления (NOTIFICATION_TIMEOUT в main.rs), чтобы
+/// дополнительные попытки успели состояться, а не легли за таймаут. Без
+/// капа большой retry_after (напр. 300) съел бы весь бюджет одной отправки;
+/// с капом попытки разнесены — хотя бы одна попытка приходится на момент
+/// после снятия лимита (пункт 10 ревью).
+const RETRY_AFTER_CAP_SECS: u64 = 30;
 
 /// Задержки между попытками sendMessage: 2 секунды, затем 5 секунд.
 const SEND_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
@@ -19,6 +31,17 @@ pub struct TelegramClient {
     token: String,
     api_base: String,
     http: reqwest::Client,
+}
+
+/// Debug без секрета: токен (и производный от него api_base) маскируются.
+impl std::fmt::Debug for TelegramClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramClient")
+            .field("token", &"***")
+            .field("api_base", &"***")
+            .field("http", &"<client>")
+            .finish()
+    }
 }
 
 /// Ошибка вызова метода Bot API.
@@ -64,6 +87,21 @@ impl std::fmt::Display for CallError {
 // blanket-конверсией в anyhow::Error.
 impl std::error::Error for CallError {}
 
+/// Является ли ошибка 409 Conflict от Telegram (у бота установлен webhook
+/// или getUpdates опрашивает другой клиент)? Демон использует это в
+/// автоопределении chat_id (resolve_chat_id_step, main.rs), чтобы один раз
+/// явно объяснить проблему, а не сыпать полной ошибкой на каждой попытке
+/// с бэк-оффом.
+///
+/// 409 приходит из `getUpdates` напрямую как `CallError::Api` (без обёртки
+/// в context), поэтому достаточно downcast верхнего уровня anyhow-ошибки.
+pub fn is_conflict(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<CallError>(),
+        Some(CallError::Api { status: 409, .. })
+    )
+}
+
 impl TelegramClient {
     pub fn new(token: &str) -> Result<TelegramClient> {
         let http = reqwest::Client::builder()
@@ -95,17 +133,20 @@ impl TelegramClient {
             .send()
             .await
             .map_err(|err| {
+                // reqwest тащит в Display полный URL с токеном — маскируем
+                // на источнике, чтобы токен не утёк в лог/ошибку (пункт 9 ревью).
+                let masked = self.hide_secret(&format!("{err:#}"));
                 CallError::Transport(
-                    anyhow::Error::new(err)
+                    anyhow::anyhow!(masked)
                         .context(format!("не удалось отправить запрос к Telegram ({method})")),
                 )
             })?;
         let status = response.status().as_u16();
         // Статус запоминаем до `.json()` — он перемещает `response`.
         let value: Value = response.json().await.map_err(|err| {
+            let masked = self.hide_secret(&format!("{err:#}"));
             CallError::Transport(
-                anyhow::Error::new(err)
-                    .context(format!("не удалось разобрать ответ Telegram ({method})")),
+                anyhow::anyhow!(masked).context(format!("не удалось разобрать ответ Telegram ({method})")),
             )
         })?;
         let description = value
@@ -137,9 +178,11 @@ impl TelegramClient {
     /// (см. [`escape_html`]). При сетевых ошибках, 429 и 5xx выполняется
     /// до [`SEND_ATTEMPTS`] попыток: задержки — [`SEND_RETRY_DELAYS`],
     /// но при 429 вместо бэк-оффа берётся время ожидания из ответа
-    /// (`parameters.retry_after`), иначе повтор может опередить снятие
-    /// ограничения Telegram и все попытки пропадут зря.
-    /// При 400 (и прочих ошибках без шанса на успех) — ошибка сразу.
+    /// (`parameters.retry_after`, с капом [`RETRY_AFTER_CAP_SECS`]), иначе
+    /// повтор может опередить снятие ограничения Telegram и все попытки
+    /// пропадут зря. При устойчивом 429 добавляются [`FLOOD_EXTRA_ATTEMPTS`]
+    /// попыток (пункт 10 ревью): лимит Telegram мог не сняться за базовый
+    /// бюджет. При 400 (и прочих ошибках без шанса на успех) — ошибка сразу.
     ///
     /// Если все попытки исчерпаны, вызывающая сторона логирует потерю
     /// уведомления: письмо остаётся непрочитанным на сервере IMAP.
@@ -150,17 +193,20 @@ impl TelegramClient {
             "parse_mode": "HTML",
         });
         let mut last_error = None;
-        for attempt in 0..SEND_ATTEMPTS {
+        // Базовый бюджет попыток + дополнительные при устойчивом 429
+        // (пункт 10 ревью).
+        let max_attempts = SEND_ATTEMPTS + FLOOD_EXTRA_ATTEMPTS;
+        for attempt in 0..max_attempts {
             if attempt > 0 {
                 // Задержка перед повтором: для 429 — retry_after из ответа
-                // Telegram (если поле есть), иначе стандартный бэк-офф
-                // (2 секунды, затем 5 секунд).
+                // Telegram (с капом, чтобы уложиться в общий таймаут
+                // отправки), иначе стандартный бэк-офф (2 секунды, затем 5).
                 let delay = match &last_error {
                     Some(CallError::Api {
                         retry_after: Some(secs),
                         ..
-                    }) => Duration::from_secs(*secs),
-                    _ => SEND_RETRY_DELAYS[attempt - 1],
+                    }) => Duration::from_secs((*secs).min(RETRY_AFTER_CAP_SECS)),
+                    _ => SEND_RETRY_DELAYS[(attempt - 1).min(SEND_RETRY_DELAYS.len() - 1)],
                 };
                 tokio::time::sleep(delay).await;
             }
@@ -170,7 +216,14 @@ impl TelegramClient {
                     if !error.retryable() {
                         return Err(error.into());
                     }
+                    let was_flood = matches!(&error, CallError::Api { status: 429, .. });
                     last_error = Some(error);
+                    // Дополнительные попытки даём только пока продолжаем
+                    // упираться в 429: если базовые попытки исчерпаны, а
+                    // последняя ошибка — не flood, не растягиваем отправку.
+                    if attempt + 1 >= SEND_ATTEMPTS && !was_flood {
+                        break;
+                    }
                 }
             }
         }
@@ -181,54 +234,116 @@ impl TelegramClient {
 
     /// Определить chat_id через getUpdates: чат последнего входящего сообщения.
     ///
-    /// Возвращает id чата и его тип (private/group/channel/…). Если у бота
-    /// ещё нет входящих сообщений — ошибка; вызывающая сторона повторяет
-    /// попытку с бэк-оффом.
+    /// Возвращает id чата, его тип (private/group/channel/…) и читаемый
+    /// идентификатор отправителя последнего private-чата
+    /// (message.from.username или first_name) — для предупреждения при
+    /// привязке (чтобы владелец заметил, если боту написал чужой человек).
+    /// Если у бота ещё нет входящих сообщений — ошибка; вызывающая сторона
+    /// повторяет попытку с бэк-оффом.
     ///
     /// Внимание: если у бота установлен webhook или getUpdates опрашивает
     /// другой клиент, API вернёт 409 Conflict — рекомендуется задавать
     /// chat_id явно в конфиге (см. README).
-    pub async fn resolve_chat_id(&self) -> Result<(i64, String)> {
+    pub async fn resolve_chat_id(&self) -> Result<(i64, String, Option<String>)> {
         let result = self.call("getUpdates", json!({})).await?;
-        extract_last_chat(&result)
-            .ok_or_else(|| anyhow!("у бота ещё нет входящих сообщений"))
+        let (id, chat_type) = extract_last_chat(&result)
+            .ok_or_else(|| anyhow!("у бота ещё нет входящих сообщений"))?;
+        let sender = extract_last_sender_label(&result);
+        Ok((id, chat_type, sender))
     }
 }
 
 /// Извлечь id и тип чата последнего апдейта с чатом из ответа getUpdates.
+///
+/// Принимаются ТОЛЬКО private-чаты (пункт 2 аудита): автоопределение не
+/// должно привязываться к группам/каналам — иначе, если третье лицо напишет
+/// боту раньше владельца, PII-уведомления могут уйти в чат атакующего.
+/// Поэтому channel_post/edited_channel_post не рассматриваются вовсе, а
+/// группы (type != "private") пропускаются.
 pub fn extract_last_chat(result: &Value) -> Option<(i64, String)> {
     let updates = result.as_array()?;
     let mut last = None;
     for update in updates {
-        for field in [
-            "message",
-            "edited_message",
-            "channel_post",
-            "edited_channel_post",
-        ] {
-            if let Some(chat) = update
+        for field in ["message", "edited_message"] {
+            let Some(chat) = update
                 .get(field)
                 .and_then(|message| message.get("chat"))
-            {
-                if let Some(chat_id) = chat.get("id").and_then(Value::as_i64) {
-                    let chat_type = chat
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string();
-                    last = Some((chat_id, chat_type));
-                    break;
-                }
+            else {
+                continue;
+            };
+            // Только private-чаты: группы/каналы не привязываем (пункт 2 аудита).
+            let chat_type = chat
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if chat_type != "private" {
+                continue;
+            }
+            if let Some(chat_id) = chat.get("id").and_then(Value::as_i64) {
+                last = Some((chat_id, chat_type.to_string()));
+                break;
             }
         }
     }
     last
 }
 
+/// Извлечь читаемый идентификатор отправителя последнего private-чата
+/// (message.from.username, иначе first_name) из ответа getUpdates.
+///
+/// Используется для предупреждения при привязке chat_id: чтобы владелец
+/// заметил, если боту раньше написал чужой человек (security-аудит). Обход
+/// зеркалит [`extract_last_chat`]: берётся ПОСЛЕДНИЙ private-чат. Возвращает
+/// None, если from отсутствует/пуст (вызывающая сторона не логирует идентификатор).
+pub fn extract_last_sender_label(result: &Value) -> Option<String> {
+    let updates = result.as_array()?;
+    let mut label = None;
+    for update in updates {
+        for field in ["message", "edited_message"] {
+            let Some(message) = update.get(field) else {
+                continue;
+            };
+            let Some(chat) = message.get("chat") else {
+                continue;
+            };
+            let chat_type = chat
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            // Только private-чаты (зеркалим extract_last_chat).
+            if chat_type != "private" {
+                continue;
+            }
+            if let Some(from) = message.get("from") {
+                let username = from.get("username").and_then(Value::as_str);
+                let first_name = from.get("first_name").and_then(Value::as_str);
+                label = Some(match (username, first_name) {
+                    (Some(u), _) if !u.is_empty() => format!("@{u}"),
+                    (_, Some(n)) if !n.is_empty() => n.to_string(),
+                    _ => String::new(),
+                });
+            }
+            break; // одно сообщение на апдейт (зеркалим extract_last_chat)
+        }
+    }
+    label.filter(|label| !label.is_empty())
+}
+
 /// Экранировать пользовательские данные для Telegram HTML parse_mode.
+///
+/// Дополнительно вырезает C0/C1 control-символы (кроме \t\n\r) и «невидимые»
+/// Cf-символы (ZWSP, LRM/RLM, bidi override, BOM): враждебное письмо не должно
+/// инъецировать ANSI-последовательности, control-мусор или невидимые символы,
+/// визуально подменяющие текст, в консоль/чат Telegram (пункт 5 аудита +
+/// security-аудит).
 pub fn escape_html(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     for ch in text.chars() {
+        if is_invisible_ch(ch)
+            || (is_control_ch(ch) && ch != '\t' && ch != '\n' && ch != '\r')
+        {
+            continue;
+        }
         match ch {
             '&' => result.push_str("&amp;"),
             '<' => result.push_str("&lt;"),
@@ -239,10 +354,36 @@ pub fn escape_html(text: &str) -> String {
     result
 }
 
+/// Является ли символ C0/C1 control-символом (пункт 5 аудита). \t (0x09),
+/// \n (0x0A), \r (0x0D) формально входят в C0, но безвредны — их не режем.
+fn is_control_ch(ch: char) -> bool {
+    ch <= '\u{1F}' || ('\u{80}'..='\u{9F}').contains(&ch)
+}
+
+/// Является ли символ «невидимым» форматным символом категории Cf, позволяющим
+/// визуально подменить текст: U+200B (ZWSP), U+200E/U+200F (LRM/RLM),
+/// U+202A–U+202E (bidi-переопределения — главный вектор подмены видимости),
+/// U+2060–U+2064 (word joiner/невидимые разделители), U+FEFF (BOM). Вырезаем
+/// (security-аудит). U+200C (ZWNJ) и U+200D (ZWJ) НЕ вырезаем — это легитимные
+/// символы (персидский/урду/индийские письмена, составные эмодзи), вектор
+/// подмены в них минимален.
+fn is_invisible_ch(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn escape_html_escapes_dangerous_characters() {
@@ -273,17 +414,21 @@ mod tests {
     }
 
     #[test]
-    fn extract_last_chat_handles_channels_and_empty() {
+    fn extract_last_chat_ignores_non_private_chats() {
+        // Пункт 2 аудита: автоопределение привязывается только к private-чатам.
+        // channel_post не рассматривается, групповое сообщение пропускается —
+        // иначе PII-уведомления могли бы уйти в чат атакующего.
         let result = json!([
             {
                 "update_id": 1,
                 "channel_post": { "chat": { "id": -1001234567890i64, "type": "channel" } }
+            },
+            {
+                "update_id": 2,
+                "message": { "chat": { "id": 333, "type": "group" } }
             }
         ]);
-        assert_eq!(
-            extract_last_chat(&result),
-            Some((-1001234567890, "channel".to_string()))
-        );
+        assert_eq!(extract_last_chat(&result), None);
         assert_eq!(extract_last_chat(&json!([])), None);
         assert_eq!(extract_last_chat(&json!({"not": "array"})), None);
     }
@@ -405,6 +550,322 @@ mod tests {
         assert_eq!(
             client.hide_secret("error at https://api.telegram.org/botsecret-token/sendMessage"),
             "error at https://api.telegram.org/bot***/sendMessage"
+        );
+    }
+
+    /// Мок Bot API с ОЧЕРЕДЬЮ ответов: каждый запрос получает следующий
+    /// ответ из очереди (последний — повторяется). Возвращает базовый URL
+    /// и счётчик полностью прочитанных запросов (для проверок бюджета
+    /// попыток). Поток с сервером живёт до конца процесса тестов.
+    fn mock_bot_api_seq(responses: Vec<(u16, String)>) -> (String, Arc<AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(!responses.is_empty(), "нужен хотя бы один ответ");
+        let responses = Arc::new(responses);
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_thread = Arc::clone(&counter);
+        std::thread::spawn(move || {
+            let mut idx = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                // Читаем запрос целиком: заголовки до \r\n\r\n + тело по
+                // Content-Length (надёжнее одиночного read).
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let headers_end = loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                let Some(headers_end) = headers_end else { continue };
+                let headers = String::from_utf8_lossy(&buf[..headers_end]).into_owned();
+                let content_length: usize = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len().saturating_sub(headers_end) < content_length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                counter_thread.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = responses[idx.min(responses.len() - 1)].clone();
+                idx += 1;
+                let head = format!(
+                    "HTTP/1.1 {status} Status\r\n\
+                     Content-Type: application/json\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), counter)
+    }
+
+    fn test_client(base: String) -> TelegramClient {
+        TelegramClient {
+            token: "test-token".to_string(),
+            api_base: base,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    #[test]
+    fn is_conflict_matches_only_409_api_error() {
+        // 409 из getUpdates приходит как CallError::Api без обёртки —
+        // downcast верхнего уровня anyhow-ошибки.
+        let conflict = anyhow::Error::new(CallError::Api {
+            status: 409,
+            description: "Conflict: webhook is set".into(),
+            retry_after: None,
+        });
+        assert!(is_conflict(&conflict));
+        // 409 с retry_after — тоже конфликт.
+        let conflict2 = anyhow::Error::new(CallError::Api {
+            status: 409,
+            description: "x".into(),
+            retry_after: Some(1),
+        });
+        assert!(is_conflict(&conflict2));
+        // Прочие статусы — не конфликт.
+        for status in [400u16, 401, 429, 500] {
+            let err = anyhow::Error::new(CallError::Api {
+                status,
+                description: "x".into(),
+                retry_after: None,
+            });
+            assert!(!is_conflict(&err), "статус {status} не должен считаться конфликтом");
+        }
+        // Транспортная ошибка и обычная ошибка — не конфликт.
+        assert!(!is_conflict(&anyhow::Error::new(CallError::Transport(anyhow::anyhow!(
+            "net"
+        )))));
+        assert!(!is_conflict(&anyhow::anyhow!("plain")));
+    }
+
+    #[test]
+    fn escape_html_strips_c0_c1_controls() {
+        // C0 (кроме \t\n\r) и C1 — вырезаются (пункт 5 аудита).
+        assert_eq!(escape_html("a\u{0000}b\u{0007}\u{001F}c"), "abc");
+        assert_eq!(escape_html("a\u{0080}b\u{009B}c"), "abc");
+        // \t\n\r — формально C0, но безвредны: сохраняются.
+        assert_eq!(escape_html("a\tb\nc\rd"), "a\tb\nc\rd");
+        // Юникод/CJK/emoji не режутся.
+        assert_eq!(escape_html("Привет 你好 🚀"), "Привет 你好 🚀");
+        // Контролы + экранирование вместе.
+        assert_eq!(escape_html("<b>\u{0001}</b>"), "&lt;b&gt;&lt;/b&gt;");
+    }
+
+    #[test]
+    fn escape_html_strips_invisible_cf_chars() {
+        // Вырезаются (security-аудит): ZWSP, LRM/RLM, bidi-переопределения,
+        // word joiner/невидимые разделители, BOM.
+        assert_eq!(escape_html("a\u{200B}b"), "ab"); // ZWSP
+        assert_eq!(escape_html("a\u{200E}b"), "ab"); // LRM
+        assert_eq!(escape_html("a\u{200F}b"), "ab"); // RLM
+        assert_eq!(escape_html("a\u{202A}b"), "ab"); // LRE
+        assert_eq!(escape_html("a\u{202B}b"), "ab"); // RLE
+        assert_eq!(escape_html("a\u{202C}b"), "ab"); // PDF
+        assert_eq!(escape_html("a\u{202D}b"), "ab"); // LRO
+        assert_eq!(escape_html("a\u{202E}b"), "ab"); // RLO
+        assert_eq!(escape_html("a\u{2060}b"), "ab"); // word joiner
+        assert_eq!(escape_html("a\u{2061}b"), "ab"); // function application
+        assert_eq!(escape_html("a\u{2062}b"), "ab"); // invisible times
+        assert_eq!(escape_html("a\u{2063}b"), "ab"); // invisible separator
+        assert_eq!(escape_html("a\u{2064}b"), "ab"); // invisible plus
+        assert_eq!(escape_html("a\u{FEFF}b"), "ab"); // BOM
+        // Легитимные языки/эмодзи не затрагиваются.
+        assert_eq!(escape_html("Привет 你好 🚀"), "Привет 你好 🚀");
+    }
+
+    #[test]
+    fn escape_html_preserves_zwnj_zwj() {
+        // НЕ вырезаются (легитимны): ZWNJ (200C — персидский/урду/индийские
+        // письмена) и ZWJ (200D — составные эмодзи); вектор подмены минимален.
+        assert_eq!(escape_html("a\u{200C}b"), "a\u{200C}b"); // ZWNJ сохранён
+        assert_eq!(escape_html("a\u{200D}b"), "a\u{200D}b"); // ZWJ сохранён
+        // Составное эмодзи (семья) не ломается: ZWJ между эмодзи сохранён.
+        assert_eq!(
+            escape_html("👨\u{200D}👩\u{200D}👧"),
+            "👨\u{200D}👩\u{200D}👧"
+        );
+    }
+
+    #[test]
+    fn extract_last_sender_label_reads_username_or_first_name() {
+        // @username приоритетнее; иначе first_name; побеждает последний private-чат.
+        let result = json!([
+            { "update_id": 1, "message": { "chat": { "id": 111, "type": "private" },
+                "from": { "username": "ivan", "first_name": "Ivan" } } },
+            { "update_id": 2, "message": { "chat": { "id": 222, "type": "private" },
+                "from": { "first_name": "Petr" } } }
+        ]);
+        assert_eq!(extract_last_sender_label(&result), Some("Petr".to_string()));
+        // username предпочитается first_name.
+        let result = json!([
+            { "update_id": 1, "message": { "chat": { "id": 111, "type": "private" },
+                "from": { "username": "ivan", "first_name": "Ivan" } } }
+        ]);
+        assert_eq!(extract_last_sender_label(&result), Some("@ivan".to_string()));
+        // Нет from (или пустой) — None.
+        let result = json!([
+            { "update_id": 1, "message": { "chat": { "id": 111, "type": "private" } } }
+        ]);
+        assert_eq!(extract_last_sender_label(&result), None);
+    }
+
+    #[test]
+    fn hide_secret_edge_cases() {
+        // Пустой токен — текст без изменений (прятать нечего).
+        let client = TelegramClient {
+            token: String::new(),
+            api_base: String::new(),
+            http: reqwest::Client::new(),
+        };
+        assert_eq!(client.hide_secret("any text"), "any text");
+        // Все вхождения заменяются; без токена — без изменений.
+        let client = TelegramClient {
+            token: "SUP3R-S3CR3T".to_string(),
+            api_base: String::new(),
+            http: reqwest::Client::new(),
+        };
+        assert_eq!(
+            client.hide_secret("SUP3R-S3CR3T and SUP3R-S3CR3T"),
+            "*** and ***"
+        );
+        assert_eq!(client.hide_secret("clean text"), "clean text");
+        // Debug не раскрывает токен.
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("SUP3R-S3CR3T"), "токен утёк в Debug: {debug}");
+    }
+
+    #[test]
+    fn extract_last_chat_covers_edited_updates_and_malformed() {
+        // edited_message c private-чатом — принимается.
+        let result = json!([
+            {
+                "update_id": 1,
+                "edited_message": { "chat": { "id": 555, "type": "private" } }
+            }
+        ]);
+        assert_eq!(extract_last_chat(&result), Some((555, "private".to_string())));
+        // edited_channel_post / channel_post — не рассматриваются вовсе.
+        let result = json!([
+            {
+                "update_id": 1,
+                "edited_channel_post": { "chat": { "id": -1001i64, "type": "channel" } }
+            }
+        ]);
+        assert_eq!(extract_last_chat(&result), None);
+        // Чат без type → "unknown" → пропускается.
+        let result = json!([
+            { "update_id": 1, "message": { "chat": { "id": 777 } } }
+        ]);
+        assert_eq!(extract_last_chat(&result), None);
+        // private-чат без id — пропускается.
+        let result = json!([
+            { "update_id": 1, "message": { "chat": { "type": "private" } } }
+        ]);
+        assert_eq!(extract_last_chat(&result), None);
+        // Последний private-апдейт побеждает, даже если позже был group.
+        let result = json!([
+            { "update_id": 1, "message": { "chat": { "id": 111, "type": "private" } } },
+            { "update_id": 2, "message": { "chat": { "id": 222, "type": "group" } } },
+            { "update_id": 3, "message": { "chat": { "id": 333, "type": "private" } } }
+        ]);
+        assert_eq!(extract_last_chat(&result), Some((333, "private".to_string())));
+    }
+
+    #[tokio::test]
+    async fn send_message_sustained_429_spends_full_budget() {
+        // Устойчивый 429 (retry_after=0 — без ожидания): базовый бюджет
+        // SEND_ATTEMPTS + FLOOD_EXTRA_ATTEMPTS попыток, затем ошибка.
+        let body = r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":0}}"#;
+        let (base, counter) = mock_bot_api_seq(vec![(429, body.to_string())]);
+        let client = test_client(base);
+        let result = client.send_message(1, "text").await;
+        assert!(result.is_err());
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            SEND_ATTEMPTS + FLOOD_EXTRA_ATTEMPTS,
+            "устойчивый 429 должен получить расширенный бюджет попыток"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_stops_immediately_on_non_retryable() {
+        // 400 — не ретраится (битый запрос повтор не улучшит).
+        let body = r#"{"ok":false,"error_code":400,"description":"Bad Request"}"#;
+        let (base, counter) = mock_bot_api_seq(vec![(400, body.to_string())]);
+        let client = test_client(base);
+        let result = client.send_message(1, "text").await;
+        assert!(result.is_err());
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn send_message_uses_retry_after_instead_of_backoff() {
+        // 429 с retry_after=0: задержка берётся из ответа, а не из базового
+        // бэк-оффа (2 с). Прошедшее время должно быть заметно меньше базовой
+        // задержки — иначе retry_after игнорируется.
+        let responses = vec![
+            (
+                429,
+                r#"{"ok":false,"error_code":429,"parameters":{"retry_after":0}}"#.to_string(),
+            ),
+            (200, r#"{"ok":true,"result":true}"#.to_string()),
+        ];
+        let (base, counter) = mock_bot_api_seq(responses);
+        let client = test_client(base);
+        let start = std::time::Instant::now();
+        assert!(client.send_message(1, "text").await.is_ok());
+        let elapsed = start.elapsed();
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "retry_after=0 не должен ждать базовый бэк-офф 2с: {elapsed:?}"
+        );
+    }
+
+    /// Тест капа занимает ~30 с реального времени (это и есть значение капа):
+    /// запускать отдельно через `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn send_message_caps_retry_after_at_30_secs() {
+        // retry_after=300 (больше капа): задержка должна быть ограничена
+        // RETRY_AFTER_CAP_SECS=30, а не 300.
+        let responses = vec![
+            (
+                429,
+                r#"{"ok":false,"error_code":429,"parameters":{"retry_after":300}}"#.to_string(),
+            ),
+            (200, r#"{"ok":true,"result":true}"#.to_string()),
+        ];
+        let (base, counter) = mock_bot_api_seq(responses);
+        let client = test_client(base);
+        let start = std::time::Instant::now();
+        assert!(client.send_message(1, "text").await.is_ok());
+        let elapsed = start.elapsed();
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= Duration::from_secs(29) && elapsed < Duration::from_secs(60),
+            "задержка должна быть capped на 30с, получено: {elapsed:?}"
         );
     }
 }

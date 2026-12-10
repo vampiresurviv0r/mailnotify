@@ -1,16 +1,21 @@
-//! mailnotify — демон-следилка за почтовым ящиком Mail.ru (IMAP).
+//! mailnotify — демон-следилка за почтовым ящиком (IMAP) с уведомлениями
+//! о новых письмах в Telegram-бота.
 //!
-//! Новые письма от whitelist-отправителей шлются уведомлением в Telegram-бота.
-//! Outlook намеренно не поддерживается.
+//! Поддерживаются пресеты провайдеров (mail.ru, gmail, yandex, outlook,
+//! custom) и произвольные серверы; фильтр отправителей — whitelist или
+//! blacklist. Нюанс Outlook: личные аккаунты с сентября 2024 не принимают
+//! basic auth (нужен XOAUTH2) — при запуске печатается предупреждение.
 
 mod config;
 mod filter;
 mod imap_mail;
+mod notify;
+mod onboard;
 mod render;
+mod state;
 mod telegram;
 
 use std::{
-    net::TcpListener,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -23,21 +28,29 @@ use anyhow::Result;
 
 use crate::imap_mail::MailEvent;
 
-/// Порт блокировки «второго экземпляра» (см. [`acquire_instance_lock`]).
-///
-/// Слушается только 127.0.0.1 и ни с чем не соединяется: сам факт занятости
-/// порта означает, что другой экземпляр mailnotify уже работает.
-const INSTANCE_LOCK_PORT: u16 = 47654;
+/// Ёмкость bounded-канала событий (письмо → отправка в Telegram). При
+/// переполнении уведомление дропается с логом (см. imap_mail.rs), чтобы
+/// очередь не росла бесконечно.
+const EVENT_QUEUE_CAPACITY: usize = 100;
+
+/// Общий таймаут на отправку одного уведомления — страховка от зависшей
+/// отправки, чтобы задача отправки не блокировалась навечно.
+const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// Сколько ждать финального дренажа очереди отправки при остановке.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Сколько ждать прихода события во время дренажа очереди после остановки.
+/// Зависший в idle.wait_while воркер закроет канал нескоро, поэтому задача
+/// отправки знает о shutdown и докачивает очередь по таймауту вместо
+/// ожидания закрытия канала (пункт 2 ревью). Окно дренажа заведомо меньше
+/// [`DRAIN_TIMEOUT`], чтобы уложиться в общий лимит main.
+const DRAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Начальная задержка первой попытки определить chat_id через getUpdates.
 const CHAT_RESOLVE_INITIAL_DELAY: Duration = Duration::from_secs(10);
 /// Максимальная задержка попыток определить chat_id (бэк-офф).
 const CHAT_RESOLVE_MAX_DELAY: Duration = Duration::from_secs(300);
-
-/// Лимит длины сообщения Telegram (sendMessage).
-const TELEGRAM_LIMIT: usize = 4096;
-/// Наш предел с запасом на экранирование и «…».
-const NOTIFICATION_LIMIT: usize = TELEGRAM_LIMIT - 6;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
@@ -46,7 +59,18 @@ async fn main() -> Result<()> {
     logging::enable_utf8_console();
     install_panic_hook();
 
-    let config_path = parse_config_path()?;
+    let (mode, config_path) = parse_args()?;
+    match mode {
+        // Мастер-опросник (TUI): сохранить конфиг, затем запустить демон.
+        Mode::Onboard => onboard::run(&config_path)?,
+        Mode::Daemon => {
+            // Если config.toml отсутствует — автоматически запускаем онбординг.
+            if !config_path.exists() {
+                onboard::run(&config_path)?;
+            }
+        }
+    }
+
     let config = config::Config::load(&config_path)?;
 
     logging::init(Some(Path::new(&config.settings.log_file)));
@@ -55,104 +79,156 @@ async fn main() -> Result<()> {
         config_path.display()
     ));
 
-    // Защита от второго экземпляра (например, ручной запуск параллельно
-    // с задачей планировщика — дубли уведомлений и гонка за состоянием).
-    let instance_lock = acquire_instance_lock();
+    // Защита от второго экземпляра: лок-файл с PID (пункт 10 ревью).
+    let instance_lock = acquire_instance_lock()?;
 
-    let sender_filter = filter::SenderFilter::new(&config.filter.senders);
-    if sender_filter.is_empty() {
-        logging::warn("filter.senders пуст — уведомления отправляться не будут");
+    let sender_filter = filter::SenderFilter::new(&config.filter.senders, config.filter.mode);
+    match sender_filter.mode() {
+        config::FilterMode::Whitelist if sender_filter.is_empty() => {
+            logging::warn("filter.senders пуст (whitelist) — уведомления отправляться не будут");
+        }
+        config::FilterMode::Blacklist if sender_filter.is_empty() => {
+            logging::info("filter.senders пуст (blacklist) — уведомления придут обо всех");
+        }
+        _ => {}
+    }
+    // Предупреждение о записях вида «Иван <addr@x.ru>»: из них берётся адрес
+    // в угловых скобках (иначе такая запись никогда не сматчилась бы — пункт 17).
+    for sender in &config.filter.senders {
+        let trimmed = sender.trim();
+        if trimmed.contains('<') || trimmed.contains('>') {
+            logging::warn(&format!(
+                "filter.senders: запись \"{trimmed}\" — будет взят адрес в <...> \
+                 как точный; проверьте формат"
+            ));
+        }
+    }
+
+    // Персистентное состояние чтения (last_uid/uidvalidity) — переживает
+    // перезапуски: письма, пришедшие пока демон был выключен, не теряются.
+    let state = Arc::new(state::StateStore::load(state::resolve_path(
+        &config.settings.state_file,
+    )));
+
+    // Раскрываем ящики по папкам: по воркера на каждую папку.
+    let mut mailboxes = Vec::new();
+    for mailbox in &config.mailboxes {
+        for resolved in mailbox.resolve()? {
+            if resolved.provider == config::Provider::Outlook {
+                logging::warn(&format!(
+                    "ящик \"{}\": провайдер Outlook — личные аккаунты с сентября 2024 \
+                     не принимают basic auth (нужен XOAUTH2); вход может не удаться",
+                    resolved.name
+                ));
+            }
+            mailboxes.push(resolved);
+        }
     }
 
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<MailEvent>();
-    for mailbox in &config.mailboxes {
+    // bounded-канал: IMAP-воркеры пишут события, асинхронная задача отправки
+    // читает их и не блокирует воркеры на медленных запросах к Telegram.
+    let (tx, rx) = tokio::sync::mpsc::channel::<MailEvent>(EVENT_QUEUE_CAPACITY);
+    for mailbox in &mailboxes {
         imap_mail::spawn_worker(
             mailbox.clone(),
             sender_filter.clone(),
             config.settings.preview_chars,
             Duration::from_secs(config.settings.reconnect_delay_secs),
+            Arc::clone(&state),
             tx.clone(),
             Arc::clone(&shutdown),
         );
     }
-
-    let telegram = telegram::TelegramClient::new(&config.telegram.bot_token)?;
-    let mut chat_id = config.telegram.chat_id;
-
-    // Состояние автоопределения chat_id (бэк-офф попыток).
-    // Первая попытка — через CHAT_RESOLVE_INITIAL_DELAY после старта.
-    let mut chat_delay = CHAT_RESOLVE_INITIAL_DELAY;
-    let mut next_chat_attempt = tokio::time::Instant::now() + CHAT_RESOLVE_INITIAL_DELAY;
+    // Своей копии у демона нет: канал закроется, когда воркеры завершатся.
+    drop(tx);
 
     logging::info(&format!(
-        "наблюдаем ящиков: {}; записей в whitelist: {}",
-        config.mailboxes.len(),
+        "наблюдаем папок ящиков: {}; записей в фильтре: {}",
+        mailboxes.len(),
         config.filter.senders.len()
     ));
-    match chat_id {
-        Some(id) => logging::info(&format!("chat_id взят из конфига: {id}")),
-        None => logging::info("chat_id будет определён автоматически через getUpdates"),
-    }
 
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-
-    loop {
-        tokio::select! {
-            maybe_event = rx.recv() => {
-                match maybe_event {
-                    Some(event) => {
-                        // Если chat_id ещё не определён и пришёл черёд попытки — пробуем.
-                        if chat_id.is_none()
-                            && tokio::time::Instant::now() >= next_chat_attempt
-                        {
-                            resolve_chat_id_step(&telegram, &mut chat_id, &mut chat_delay, &mut next_chat_attempt).await;
-                        }
-                        send_notification(&telegram, chat_id, event).await;
-                    }
-                    None => {
-                        logging::info("канал событий закрыт — завершаю работу");
-                        break;
-                    }
-                }
-            }
-            _ = &mut ctrl_c => {
-                logging::info("получен Ctrl+C — корректная остановка");
-                shutdown.store(true, Ordering::Relaxed);
-                // Вычитываем оставшиеся события, чтобы уже полученные письма
-                // не потерялись молча.
-                let mut drained = 0usize;
-                while let Ok(event) = rx.try_recv() {
-                    drained += 1;
-                    send_notification(&telegram, chat_id, event).await;
-                }
-                if drained > 0 {
-                    logging::info(&format!(
-                        "перед выходом обработано отложенных событий: {drained}"
-                    ));
-                }
-                break;
-            }
-            // Периодические попытки определить chat_id, пока он не определён.
-            _ = tokio::time::sleep_until(next_chat_attempt), if chat_id.is_none() => {
-                resolve_chat_id_step(&telegram, &mut chat_id, &mut chat_delay, &mut next_chat_attempt).await;
-            }
+    // Асинхронная задача отправки: прямая доставка в Telegram своего бота.
+    // validate() гарантирует наличие [telegram] с bot_token; match — на
+    // случай прямого вызова без validate().
+    let telegram_cfg = match &config.telegram {
+        Some(cfg) => cfg,
+        None => anyhow::bail!("не задан [telegram]: укажите bot_token вашего бота"),
+    };
+    let telegram = telegram::TelegramClient::new(&telegram_cfg.bot_token)?;
+    // chat_id: явное значение в конфиге имеет приоритет. Иначе — сохранённое
+    // в state (security-аудит: чат, определённый на первом запуске, переиспользуется
+    // как «дефолт», и после перезапуска демон НЕ перепривязывается через
+    // getUpdates — иначе чат третьего лица, написавшего боту пока демон был
+    // выключен, мог бы снова стать «последним private-чатом»). Если ничего нет —
+    // автоопределяем через getUpdates (первый запуск); результат сохраняется
+    // в state (см. resolve_chat_id_step).
+    let chat_id = match telegram_cfg.chat_id {
+        Some(id) => {
+            logging::info(&format!("chat_id взят из конфига: {id}"));
+            Some(id)
         }
+        None => match state.get_chat_id() {
+            Some(id) => {
+                logging::info(&format!(
+                    "chat_id взят из state (определён при предыдущем запуске): {id}"
+                ));
+                Some(id)
+            }
+            None => {
+                logging::info("chat_id будет определён автоматически через getUpdates");
+                None
+            }
+        },
+    };
+    let send_task = tokio::spawn(run_send_loop(
+        rx,
+        telegram,
+        chat_id,
+        Arc::clone(&state),
+        Arc::clone(&shutdown),
+    ));
+
+    // Ждём Ctrl+C.
+    let _ = tokio::signal::ctrl_c().await;
+    logging::info("получен Ctrl+C — корректная остановка");
+    shutdown.store(true, Ordering::Relaxed);
+
+    // Финальный дренаж: даём задаче отправки дослать накопленное. Задача
+    // отправки знает о shutdown и докачивает очередь по таймауту
+    // (DRAIN_QUEUE_TIMEOUT), а не ждёт закрытия канала: зависший в
+    // idle.wait_while воркер закроет его нескоро (пункт 2 ревью). Если кто-то
+    // всё же завис — не ждём вечно (пункт 14 ревью: обычный return вместо
+    // process::exit).
+    match tokio::time::timeout(DRAIN_TIMEOUT, send_task).await {
+        Ok(_) => {}
+        Err(_) => logging::warn("не дождались завершения отправки за отведённое время — завершаюсь"),
     }
 
     logging::info("mailnotify остановлен");
     drop(instance_lock);
-    std::process::exit(0);
+    Ok(())
 }
 
-/// Разобрать аргументы командной строки: `-c/--config <путь>`.
-fn parse_config_path() -> Result<PathBuf> {
+/// Режим работы: демон или онбординг (мастер-опросник).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Демон: IMAP → Telegram (свой бот, bot_token).
+    Daemon,
+    /// Онбординг: TUI-мастер настройки, затем запуск демона.
+    Onboard,
+}
+
+/// Разобрать аргументы командной строки: подкоманду (`onboard`) и `-c/--config <путь>`.
+fn parse_args() -> Result<(Mode, PathBuf)> {
     let mut args = std::env::args().skip(1);
+    let mut mode = Mode::Daemon;
     let mut config_path = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "onboard" => mode = Mode::Onboard,
             "-c" | "--config" => {
                 let path = args
                     .next()
@@ -161,93 +237,324 @@ fn parse_config_path() -> Result<PathBuf> {
             }
             "-h" | "--help" => {
                 println!(
-                    "mailnotify — демон уведомлений о новых письмах Mail.ru в Telegram.\n\n\
-                     Использование: mailnotify [-c <путь к config.toml>]\n\
-                     По умолчанию берётся config.toml рядом с исполняемым файлом."
+                    "mailnotify — коннектор «любая почта → Telegram-бот».\n\n\
+                     Использование:\n\
+                     \x20 mailnotify [-c <путь к config.toml>]        демон (уведомления о письмах)\n\
+                     \x20 mailnotify onboard [-c <путь к config.toml>] мастер настройки (TUI)\n\n\
+                     По умолчанию берётся config.toml рядом с исполняемым файлом.\n\
+                     Если config.toml отсутствует, демон запускает мастер настройки (onboard)."
                 );
                 std::process::exit(0);
             }
             other => anyhow::bail!("неизвестный аргумент: {other} (см. --help)"),
         }
     }
-    Ok(config_path.unwrap_or_else(default_config_path))
+    Ok((mode, config_path.unwrap_or_else(default_config_path)))
 }
 
-/// Путь к конфигу по умолчанию: config.toml рядом с исполняемым файлом.
+/// Путь к конфигу демона по умолчанию: config.toml рядом с исполняемым файлом.
 fn default_config_path() -> PathBuf {
+    sibling_config_path("config.toml")
+}
+
+/// Файл `name` в каталоге исполняемого файла (или cwd — best effort).
+fn sibling_config_path(name: &str) -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("config.toml")))
-        .unwrap_or_else(|| PathBuf::from("config.toml"))
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// Заблокировать запуск второго экземпляра: bind TcpListener на редком порту.
+/// Заблокировать запуск второго экземпляра демона: лок-файл с PID.
 ///
-/// Сокет удерживается до конца работы демона; прослушивание не ведётся,
-/// порт используется только как флаг занятости. При занятости — понятная
-/// ошибка и выход (коды 2).
-fn acquire_instance_lock() -> TcpListener {
-    match TcpListener::bind(("127.0.0.1", INSTANCE_LOCK_PORT)) {
-        Ok(listener) => listener,
-        Err(error) => {
-            // Порт мог занять не только второй экземпляр демона, но и
-            // постороннее ПО — формулировка не утверждает наверняка.
-            logging::error(&format!(
-                "порт {INSTANCE_LOCK_PORT} на 127.0.0.1 занят ({error}) — возможно, уже \
-                 запущен другой экземпляр mailnotify. Если это ошибка — убедитесь, что \
-                 процесс mailnotify не работает и порт не держит другое ПО, и повторите \
-                 запуск."
-            ));
-            std::process::exit(2);
+/// Файл создаётся атомарно (create_new). Если файл занят и процесс жив — это
+/// второй экземпляр (понятная ошибка, код 2). Если процесс мёртв (устаревший
+/// лок после сбоя) — захватываем файл.
+pub(crate) fn acquire_instance_lock() -> Result<InstanceLock> {
+    let path = instance_lock_path();
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                return Ok(InstanceLock { path });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Some(pid) = read_lock_pid(&path) {
+                    if process_alive(pid) {
+                        logging::error(&format!(
+                            "уже запущен другой экземпляр mailnotify (демон), PID {pid} — \
+                             лок: {}. Если это ошибка, удалите лок-файл и повторите запуск.",
+                            path.display()
+                        ));
+                        std::process::exit(2);
+                    }
+                }
+                // Лок устарел (процесс мёртв или PID непрочитаем) — захватываем.
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(error) => {
+                logging::error(&format!(
+                    "не удалось создать лок-файл {}: {error}",
+                    path.display()
+                ));
+                std::process::exit(2);
+            }
         }
     }
 }
 
+/// Лок-файл экземпляра; при Drop удаляется (корректное освобождение).
+pub(crate) struct InstanceLock {
+    path: PathBuf,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Путь лок-файла демона в per-user рантайм-каталоге.
+///
+/// На Linux это XDG_RUNTIME_DIR (/run/user/UID, режим 0700 — чужие пользователи
+/// не могут заранее создать там файл, пункт 8 аудита: world-writable /tmp
+/// позволял любому локальному юзеру пре-создать лок с живым PID и устроить DoS
+/// старта). На Windows/macOS `std::env::temp_dir()` уже per-user. Фолбэк —
+/// системный temp.
+fn instance_lock_path() -> PathBuf {
+    runtime_base_dir().join("mailnotify-daemon.lock")
+}
+
+/// Per-user базовый каталог для лок-файлов (пункт 8 аудита).
+fn runtime_base_dir() -> PathBuf {
+    // На Linux XDG_RUNTIME_DIR per-user (0700) — чужие юзеры файл не пре-создадут.
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let path = PathBuf::from(dir);
+            if path.is_dir() {
+                return path;
+            }
+        }
+    }
+    // На Windows/macOS temp_dir() уже изолирован по пользователю.
+    std::env::temp_dir()
+}
+
+/// Прочитать PID из лок-файла.
+fn read_lock_pid(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Жив ли процесс с данным PID.
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    // tasklist есть в любой Windows; сообщение «нет подходящих задач» не
+    // содержит цифр, поэтому поиск PID в выводе надёжен вне зависимости от локали.
+    match std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+    {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()),
+        // Не смогли проверить — считаем живым (консервативно, не отберём лок).
+        Err(_) => true,
+    }
+}
+
+/// Жив ли процесс с данным PID.
+#[cfg(not(windows))]
+fn process_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Выставить права «только владелец» (0600) на unix. Файлы демона содержат
+/// секреты (токен бота, пароли) или PII (логи: отправители/темы; state: email
+/// владельца в ключах) — дефолтные 0644 читаемы всеми локальными
+/// пользователями. На других ОС — no-op. Общая утилита (logging, state,
+/// онбординг).
+#[cfg(unix)]
+pub(crate) fn set_owner_only(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|err| {
+        anyhow::anyhow!(
+            "не удалось выставить права 0600 на {}: {err}",
+            path.display()
+        )
+    })
+}
+
+/// См. #[cfg(unix)]-версию.
+#[cfg(not(unix))]
+pub(crate) fn set_owner_only(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 /// Одна попытка определить chat_id через getUpdates.
+///
+/// При успехе chat_id сохраняется в state (security-аудит: при последующих
+/// запусках он берётся как «дефолт», демон не перепривязывается через
+/// getUpdates), и логируется крупное предупреждение с кандидатом-отправителем
+/// (username/first_name) — чтобы владелец заметил, если боту написал чужой.
 ///
 /// При неудаче логируется инструкция («напишите боту любое сообщение»)
 /// и задержка увеличивается (бэк-офф); следующее время попытки
 /// записывается в `next_chat_attempt`.
+///
+/// Особый случай — 409 Conflict (у бота webhook или getUpdates опрашивает
+/// другой клиент): первый 409 объясняется один раз отдельным сообщением
+/// (`conflict_warned`), дальнейшие попытки — обычное сообщение с бэк-оффом,
+/// чтобы не заспамить лог на каждой попытке.
 async fn resolve_chat_id_step(
     telegram: &telegram::TelegramClient,
+    state: &state::StateStore,
     chat_id: &mut Option<i64>,
     chat_delay: &mut Duration,
     next_chat_attempt: &mut tokio::time::Instant,
+    conflict_warned: &mut bool,
 ) {
     match telegram.resolve_chat_id().await {
-        Ok((id, chat_type)) => {
+        Ok((id, _chat_type, sender)) => {
             *chat_id = Some(id);
-            logging::info(&format!(
-                "chat_id определён автоматически через getUpdates: {id} (тип чата: {chat_type})"
+            // Сохраняем определённый chat_id в state: при следующих запусках
+            // он берётся как «дефолт» (без перепривязки через getUpdates —
+            // security-аудит: иначе чат третьего лица мог бы снова стать
+            // «последним private-чатом» после перезапуска).
+            state.set_chat_id(id);
+            // Крупное предупреждение при привязке (пункт 2 аудита):
+            // автоопределение берёт последний private-чат, но если боту раньше
+            // написал третье лицо, привязка могла уйти в его чат. Логируем
+            // кандидата-отправителя (username/first_name), чтобы владелец
+            // заметил чужака (PII в логе — в рамках уже задокументированного).
+            let sender_info = match sender.as_deref() {
+                Some(label) if !label.is_empty() => format!(" Кандидат-отправитель: {label}."),
+                _ => String::new(),
+            };
+            logging::warn(&format!(
+                "chat_id определён автоматически через getUpdates: {id}.{sender_info}\n\
+                 ВНИМАНИЕ: убедитесь, что это ВАШ чат — автоопределение берёт \
+                 последний private-чат, и если боту раньше написал третье лицо, \
+                 привязка могла уйти в его чат. Чтобы исключить это, задайте \
+                 chat_id явно в [telegram] конфиге."
             ));
         }
         Err(error) => {
             *chat_delay = (*chat_delay * 2).min(CHAT_RESOLVE_MAX_DELAY);
-            logging::warn(&format!(
-                "chat_id не определён: {}. Напишите боту любое сообщение — \
-                 чат определится автоматически. Следующая попытка через {} сек.",
-                telegram.hide_secret(&format!("{error:#}")),
-                chat_delay.as_secs()
-            ));
+            if telegram::is_conflict(&error) && !*conflict_warned {
+                *conflict_warned = true;
+                logging::warn(
+                    "getUpdates вернул 409 Conflict: у бота установлен webhook \
+                     или getUpdates опрашивает другой клиент (например, второй \
+                     экземпляр демона с тем же токеном). Автоопределение chat_id \
+                     работать не будет — задайте chat_id явно в [telegram] \
+                     конфиге (см. README, «Траблшутинг»).",
+                );
+            } else {
+                logging::warn(&format!(
+                    "chat_id не определён: {}. Напишите боту любое сообщение — \
+                     чат определится автоматически. Следующая попытка через {} сек.",
+                    telegram.hide_secret(&format!("{error:#}")),
+                    chat_delay.as_secs()
+                ));
+            }
         }
     }
     *next_chat_attempt = tokio::time::Instant::now() + *chat_delay;
 }
 
+/// Асинхронная задача отправки уведомлений: читает события из bounded-канала
+/// и шлёт их в Telegram, не блокируя IMAP-воркеры. Автоопределение chat_id
+/// живёт здесь же.
+async fn run_send_loop(
+    mut rx: tokio::sync::mpsc::Receiver<MailEvent>,
+    telegram: telegram::TelegramClient,
+    mut chat_id: Option<i64>,
+    state: Arc<state::StateStore>,
+    shutdown: Arc<AtomicBool>,
+) {
+    // Состояние автоопределения chat_id (бэк-офф попыток).
+    // Первая попытка — через CHAT_RESOLVE_INITIAL_DELAY после старта.
+    let mut chat_delay = CHAT_RESOLVE_INITIAL_DELAY;
+    let mut next_chat_attempt = tokio::time::Instant::now() + CHAT_RESOLVE_INITIAL_DELAY;
+    // 409 Conflict объясняем в логе один раз (см. resolve_chat_id_step).
+    let mut conflict_warned = false;
+
+    loop {
+        // Запрошена остановка: докачиваем остаток очереди по таймауту и
+        // выходим. Зависший в idle.wait_while воркер закроет канал нескоро
+        // (пункт 2 ревью), поэтому не ждём его закрытия, а дренажем в окно
+        // DRAIN_QUEUE_TIMEOUT — накопленные уведомления не теряются.
+        if shutdown.load(Ordering::Relaxed) {
+            match tokio::time::timeout(DRAIN_QUEUE_TIMEOUT, rx.recv()).await {
+                Ok(Some(event)) => {
+                    send_notification(&telegram, chat_id, event).await;
+                    continue;
+                }
+                Ok(None) => break, // канал закрыт — очередь пуста
+                Err(_) => {
+                    logging::warn(
+                        "не дождались дренажа очереди событий за отведённое время — завершаю отправку",
+                    );
+                    break;
+                }
+            }
+        }
+        tokio::select! {
+            maybe_event = rx.recv() => {
+                match maybe_event {
+                    Some(event) => {
+                        // Если chat_id ещё не определён и пришёл черёд попытки — пробуем.
+                        if chat_id.is_none()
+                            && tokio::time::Instant::now() >= next_chat_attempt
+                        {
+                            resolve_chat_id_step(&telegram, &state, &mut chat_id, &mut chat_delay, &mut next_chat_attempt, &mut conflict_warned).await;
+                        }
+                        send_notification(&telegram, chat_id, event).await;
+                    }
+                    None => {
+                        logging::info("канал событий закрыт — завершаю отправку");
+                        break;
+                    }
+                }
+            }
+            // Периодические попытки определить chat_id, пока он не определён.
+            _ = tokio::time::sleep_until(next_chat_attempt), if chat_id.is_none() => {
+                resolve_chat_id_step(&telegram, &state, &mut chat_id, &mut chat_delay, &mut next_chat_attempt, &mut conflict_warned).await;
+            }
+        }
+    }
+}
+
 /// Отправить уведомление о новом письме; чат может быть ещё не определён.
+/// Отправка обёрнута в общий таймаут [`NOTIFICATION_TIMEOUT`].
 async fn send_notification(telegram: &telegram::TelegramClient, chat_id: Option<i64>, event: MailEvent) {
     match chat_id {
         Some(id) => {
-            let text = format_notification(&event);
-            if let Err(error) = telegram.send_message(id, &text).await {
-                // Ошибка одного уведомления не роняет демон; send_message
-                // уже сделал отведённые попытки. Письмо остаётся непрочитанным
-                // на сервере IMAP — в почтовом клиенте оно будет видно.
-                logging::error(&format!(
-                    "не удалось отправить уведомление (письмо останется непрочитанным \
-                     на сервере): {}",
-                    telegram.hide_secret(&format!("{error:#}"))
-                ));
+            let text = notify::format_notification(&event);
+            let outcome =
+                tokio::time::timeout(NOTIFICATION_TIMEOUT, telegram.send_message(id, &text)).await;
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    // Ошибка одного уведомления не роняет демон; send_message
+                    // уже сделал отведённые попытки. Письмо остаётся непрочитанным
+                    // на сервере IMAP — в почтовом клиенте оно будет видно.
+                    logging::error(&format!(
+                        "не удалось отправить уведомление (письмо останется непрочитанным \
+                         на сервере): {}",
+                        telegram.hide_secret(&format!("{error:#}"))
+                    ));
+                }
+                Err(_) => {
+                    logging::error(
+                        "таймаут отправки уведомления (письмо останется непрочитанным на сервере)",
+                    );
+                }
             }
         }
         None => {
@@ -259,92 +566,6 @@ async fn send_notification(telegram: &telegram::TelegramClient, chat_id: Option<
             ));
         }
     }
-}
-
-/// Собрать текст уведомления (Telegram HTML parse_mode), уложившись
-/// в [`NOTIFICATION_LIMIT`].
-///
-/// Все пользовательские данные экранируются. При переполнении сначала
-/// режется превью, затем тема (с «…»); финальная жёсткая обрезка не оставляет
-/// «висящих» HTML-сущностей.
-fn format_notification(event: &MailEvent) -> String {
-    let mailbox = telegram::escape_html(&event.mailbox);
-    let from = telegram::escape_html(&event.from);
-    let mut subject = event.subject.clone();
-    let mut preview = event.preview.clone();
-
-    // Фиксированный каркас шаблона (в фиксированных частях нет символов для экранирования).
-    let overhead: usize = "📬 Новое письмо — ".chars().count()
-        + "\nОт: ".chars().count()
-        + "\nТема: ".chars().count()
-        + "\n\n".chars().count();
-
-    let total_len = |subject: &str, preview: &str| {
-        overhead
-            + mailbox.chars().count()
-            + from.chars().count()
-            + telegram::escape_html(subject).chars().count()
-            + telegram::escape_html(preview).chars().count()
-    };
-    let build = |subject: &str, preview: &str| {
-        format!(
-            "📬 Новое письмо — {}\nОт: {}\nТема: {}\n\n{}",
-            mailbox,
-            from,
-            telegram::escape_html(subject),
-            telegram::escape_html(preview),
-        )
-    };
-
-    if total_len(&subject, &preview) <= NOTIFICATION_LIMIT {
-        return build(&subject, &preview);
-    }
-    // Сначала режем превью (по неэкранированному тексту — не ломаем сущности).
-    // Бюджет обрезки — с запасом +1 на «…», который дописывает truncate_chars:
-    // без запаса чистое сокращение выходит на overflow - 1 символ, и итог
-    // может превысить лимит на 1 символ.
-    let overflow = total_len(&subject, &preview) - NOTIFICATION_LIMIT;
-    let preview_cut = preview.chars().count().saturating_sub(overflow + 1);
-    preview = truncate_chars(&preview, preview_cut);
-    if total_len(&subject, &preview) <= NOTIFICATION_LIMIT {
-        return build(&subject, &preview);
-    }
-    // Всё ещё переполнено (огромные отправитель/тема) — режем тему
-    // (так же, с запасом +1 на «…»).
-    let overflow = total_len(&subject, &preview) - NOTIFICATION_LIMIT;
-    let subject_cut = subject.chars().count().saturating_sub(overflow + 1);
-    subject = truncate_chars(&subject, subject_cut);
-    if total_len(&subject, &preview) <= NOTIFICATION_LIMIT {
-        return build(&subject, &preview);
-    }
-    // Крайний случай: жёсткая обрезка готового текста.
-    hard_truncate(&build(&subject, &preview), NOTIFICATION_LIMIT)
-}
-
-/// Обрезать текст до max_chars символов; если обрезали — дописать «…».
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut result: String = text.chars().take(max_chars).collect();
-    result.push('…');
-    result
-}
-
-/// Жёсткая обрезка готового текста: не оставлять в конце «висящий» «&»
-/// (сущность без закрывающей «;») — Telegram может отвергнуть такой HTML.
-fn hard_truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut result: String = text.chars().take(max_chars).collect();
-    if let Some(amp_pos) = result.rfind('&') {
-        if !result[amp_pos..].contains(';') {
-            // «&» — ASCII, значит amp_pos — граница символа.
-            result.truncate(amp_pos);
-        }
-    }
-    result
 }
 
 /// Panic hook: причину паники писать в лог (и stdout), а не только в stderr.
@@ -365,7 +586,7 @@ fn install_panic_hook() {
     }));
 }
 
-mod logging {
+pub(crate) mod logging {
     //! Лёгкий хелпер логирования: вывод в stdout и одновременная дописка
     //! в файл с временными метками. Без внешних зависимостей.
 
@@ -401,6 +622,10 @@ mod logging {
                             let _ = file.write_all(&[0xEF, 0xBB, 0xBF]);
                         }
                     }
+                    // Лог содержит PII (отправители/темы писем) — закрываем
+                    // права до «только владелец» (0600 на unix). Best effort:
+                    // ошибку не логируем (логгер ещё не готов), не роняем демон.
+                    let _ = crate::set_owner_only(path);
                     Some(file)
                 }
                 Err(error) => {
@@ -583,118 +808,3 @@ mod logging {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn event(subject: &str, from: &str, preview: &str) -> MailEvent {
-        MailEvent {
-            mailbox: "тест".to_string(),
-            from: from.to_string(),
-            subject: subject.to_string(),
-            preview: preview.to_string(),
-        }
-    }
-
-    #[test]
-    fn short_notification_is_not_truncated() {
-        let text = format_notification(&event("Тест", "a@b.c", "тело письма"));
-        assert!(text.chars().count() <= NOTIFICATION_LIMIT);
-        assert!(text.contains("Тест"));
-        assert!(text.contains("a@b.c"));
-        assert!(text.contains("тело письма"));
-        assert!(!text.contains('…'));
-    }
-
-    #[test]
-    fn huge_subject_is_truncated_to_limit() {
-        let subject = "x".repeat(6000);
-        let text = format_notification(&event(&subject, "a@b.c", "тело"));
-        assert!(text.chars().count() <= NOTIFICATION_LIMIT);
-        assert!(text.contains('…'));
-    }
-
-    #[test]
-    fn huge_preview_and_from_are_truncated() {
-        let preview = "y".repeat(3500);
-        let from = "f".repeat(3000);
-        let text = format_notification(&event("Тест", &from, &preview));
-        assert!(text.chars().count() <= NOTIFICATION_LIMIT);
-        assert!(text.contains('…'));
-    }
-
-    #[test]
-    fn slight_overflow_is_absorbed_by_preview_subject_untouched() {
-        // Итог превышает лимит на 2 символа: обрезка превью с бюджетом
-        // на «…» должна точно покрыть переполнение — тема не тронута.
-        let subject = "S".repeat(3000);
-        let preview = "P".repeat(1052);
-        let text = format_notification(&event(&subject, "a@b.c", &preview));
-        assert!(text.chars().count() <= NOTIFICATION_LIMIT);
-        assert!(
-            text.contains(&subject),
-            "при небольшом переполнении тема не должна обрезаться"
-        );
-        // Превью сокращено на overflow: 1049 символов + «…».
-        assert_eq!(text.chars().filter(|c| *c == 'P').count(), 1049);
-        assert!(text.ends_with('…'));
-    }
-
-    #[test]
-    fn subject_truncation_really_shortens_when_preview_cannot_absorb() {
-        // Пустое превью + огромная тема: превью не может покрыть переполнение,
-        // поэтому шаг обрезки темы должен быть реальным (не no-op: замена
-        // последнего символа на «…» той же длины).
-        let subject = "S".repeat(4095);
-        let text = format_notification(&event(&subject, "a@b.c", ""));
-        assert!(text.chars().count() <= NOTIFICATION_LIMIT);
-        let subject_line = text
-            .lines()
-            .find(|line| line.starts_with("Тема:"))
-            .expect("в уведомлении есть строка темы");
-        let s_count = subject_line.chars().filter(|c| *c == 'S').count();
-        assert!(s_count < 4095, "тема не обрезана: {s_count} символов");
-        assert!(
-            subject_line.ends_with('…'),
-            "обрезанная тема должна заканчиваться на «…»"
-        );
-        // Без висящих сущностей.
-        if let Some(pos) = text.rfind('&') {
-            assert!(text[pos..].contains(';'), "висящая сущность: {text:?}");
-        }
-    }
-
-    #[test]
-    fn truncation_does_not_leave_dangling_entity() {
-        // Отправитель весь из «&»: после жёсткой обрезки в конце не должно
-        // остаться сущности без закрывающей «;».
-        let from = "&".repeat(3000);
-        let preview = "z".repeat(3500);
-        let text = format_notification(&event("Тест", &from, &preview));
-        assert!(text.chars().count() <= NOTIFICATION_LIMIT);
-        if let Some(pos) = text.rfind('&') {
-            assert!(
-                text[pos..].contains(';'),
-                "висящая сущность в конце: {text:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn hard_truncate_boundaries() {
-        assert_eq!(hard_truncate("abc", 5), "abc");
-        assert_eq!(hard_truncate("abcdef", 3), "abc");
-        // обрезаем перед висящим «&»
-        assert_eq!(hard_truncate("ab&cd", 4), "ab");
-        // полная сущность сохраняется
-        assert_eq!(hard_truncate("ab&amp;cd", 7), "ab&amp;");
-    }
-
-    #[test]
-    fn truncate_chars_adds_ellipsis_only_when_needed() {
-        assert_eq!(truncate_chars("abc", 3), "abc");
-        assert_eq!(truncate_chars("abcd", 3), "abc…");
-        assert_eq!(truncate_chars("", 5), "");
-        assert_eq!(truncate_chars("привет", 2), "пр…");
-    }
-}

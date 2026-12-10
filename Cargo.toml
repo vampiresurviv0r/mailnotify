@@ -2,7 +2,7 @@
 name = "mailnotify"
 version = "0.1.0"
 edition = "2021"
-description = "Демон-следилка за почтовым ящиком Mail.ru: уведомления о новых письмах от whitelist-отправителей в Telegram-бота"
+description = "Открытый коннектор «любая почта → Telegram-бот»: демон следит за IMAP-ящиком любого провайдера и шлёт уведомления через вашего собственного бота"
 
 [dependencies]
 anyhow = "1"
@@ -16,3 +16,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 toml = "1"
+# TUI-онбординг (мастер-опросник): терминальный UI и обработчик клавиш.
+ratatui = "0.29"
+crossterm = "0.28"

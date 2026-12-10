@@ -1,311 +1,708 @@
 # mailnotify
 
-Демон-следилка за почтовым ящиком Mail.ru (IMAP): новые письма от
-whitelist-отправителей шлются уведомлением в Telegram-бота.
+Открытый коннектор **«любая почта → Telegram-бот»**: демон на вашем компьютере
+следит за IMAP-ящиком и присылает уведомление о новых письмах в Telegram через
+вашего собственного бота.
 
-**Outlook намеренно не поддерживается** — демон работает только по IMAP
-(заточен под Mail.ru: `imap.mail.ru:993`, TLS).
+[Русский](#русский) · [English](#english)
 
-## Как это работает
+---
 
-- Подключение к ящику по IMAP (TLS, порт 993); логин — полный email,
-  пароль — «пароль приложения» Mail.ru.
-- Мониторинг папки (по умолчанию `INBOX`) через IDLE в реальном времени.
-  Mail.ru рвёт IDLE примерно через 30 минут — демон корректно переспрашивает
-  IDLE каждые 20 минут; при обрыве/ошибке автоматически переподключается
-  с задержкой `settings.reconnect_delay_secs` (это **нижняя граница** —
-  фактический цикл включает также время самой попытки подключения).
-- **Демон не меняет статусы писем на сервере.** Чтение идёт только через
-  `BODY.PEEK` (флаг `\Seen` не ставится): счётчик непрочитанных в почтовом
-  приложении телефона/клиенте сохраняется. Файла состояния нет: прогресс
-  чтения (`last_uid` и `UIDVALIDITY`) хранится в памяти воркера ящика.
-- При старте и после каждого переподключения (SELECT) демон получает
-  UIDVALIDITY и максимальный UID папки. Если UIDVALIDITY изменилась или
-  это первый запуск — **старые письма молча пропускаются** (уведомлений
-  о них не будет, так задумано). Иначе работа продолжается с `last_uid`.
-- Новые письма ищутся запросом `UID SEARCH last_uid+1:*` по возрастанию;
-  после обработки пачки `last_uid` сдвигается. Если в середине пачки
-  произошла ошибка, пачка обрабатывается заново после переподключения
-  (возможны повторные уведомления об уже отправленных — цена батчевой
-  семантики).
-- Письма для превью тянутся **частично** (`BODY.PEEK[]<0.256000>` — не более
-  256 КБ на письмо, чтобы не раздувать память и не ловить троттлинг);
-  если MIME оборвался на середине части или сервер не поддерживает partial
-  fetch — фолбэк на полное письмо.
-- Фильтр отправителей (`filter.senders`):
-  - запись с «@» — точное совпадение адреса из заголовка From (без учёта регистра);
-  - без «@» — подстрока во всём заголовке From (имя или адрес, без учёта регистра).
-- Уведомление через Telegram Bot API `sendMessage`: имя ящика, отправитель,
-  тема и отрывок текста (приоритет `text/plain`, иначе `text/html` → обычный
-  текст), обрезанный до `preview_chars` символов с «…». Итоговый текст
-  дополнительно урезается до 4090 символов (лимит Telegram — 4096).
-  Отправляется с `parse_mode=HTML`; все пользовательские данные экранируются.
-- **Ретраи уведомлений:** при сетевых ошибках, 429 и 5xx `sendMessage`
-  повторяется (3 попытки; задержки 2 с и 5 с, а при 429 — время ожидания,
-  указанное Telegram в `parameters.retry_after`). При 400 (битые данные) —
-  письмо пропускается с записью в лог. **Если Telegram недоступен и все
-  попытки исчерпаны, уведомление о письме теряется** — письмо остаётся
-  непрочитанным на сервере IMAP, в почтовом приложении вы его увидите.
-- Если `telegram.chat_id` пуст — чат определяется автоматически через
-  `getUpdates` (чат последнего входящего сообщения; тип выбранного чата
-  логируется). Если сообщений у бота ещё не было, в лог пишется инструкция
-  «напишите боту любое сообщение», и попытки повторяются с экспоненциальным
-  бэк-оффом: первая — через 10 с после старта, далее 20 → 40 → … → 300 с.
-- Логирование в stdout и одновременно в файл (`settings.log_file`)
-  с временными метками (местное время). Паники воркеров также пишутся в лог
-  (кастомный panic hook), а не только в stderr.
-- Ошибки разбора TOML печатаются без снаппета исходника — только позиция
-  (строка/колонка) и краткая причина, чтобы пароль не «утёк» в консоль.
-- Ctrl+C — корректная остановка: демон вычитывает оставшиеся события из
-  очереди (уже полученные письма не теряются) и завершается.
-- Защита от второго экземпляра: при запуске занят порт 47654 на 127.0.0.1
-  (слуатель не используется, порт — только флаг занятости). Если порт занят,
-  выводится понятная ошибка и выход с кодом 2.
+## Русский
 
-## Требования
+### Что это и как работает
 
-- Windows (для автозапуска используется Task Scheduler).
-- Rust (сборка проверена на 1.99.1).
-- Ящик Mail.ru с включённым доступом по IMAP.
+`mailnotify` — локальный демон, который:
 
-> **Примечание про тулчейн на Windows.** Если при сборке ошибка
-> «linker `link.exe` not found» — не установлены Visual Studio Build Tools
-> (компонент «Desktop development with C++»). Либо установите их, либо
-> используйте тулчейн GNU:
->
-> ```powershell
-> rustup toolchain install stable-x86_64-pc-windows-gnu
-> rustup override set stable-x86_64-pc-windows-gnu   # в каталоге проекта
-> cargo build --release
-> ```
+- подключается к вашему почтовому ящику по IMAP (пресеты провайдеров
+  **mail.ru, gmail, yandex, outlook** или произвольный сервер — `custom`);
+- фильтрует письма по списку отправителей (**whitelist** или **blacklist**);
+- присылает уведомление о новом письме (отправитель, тема, превью текста)
+  в ваш чат с Telegram-ботом.
 
-## 1. Получение «пароля приложения» Mail.ru
+**Всё происходит на вашем компьютере.** Демон сам подключается к почтовому
+серверу и к Telegram Bot API прямо с вашей машины — почта не покидает
+компьютер и не проходит через чужие серверы. Бота вы создаёте сами через
+@BotFather — это бесплатно и хостить нечего: модель «свой бот» выбрана вместо
+общего хаба, чтобы каждому пользователю не требовался сервер.
 
-Обычный пароль от почты для IMAP не подойдёт — нужен специальный пароль
-внешнего приложения (актуальная инструкция: help.mail.ru/mail/login/mailer/).
+Как это работает:
 
-1. Убедитесь, что к почте привязан телефон (раздел
-   [Контакты и адреса](https://id.mail.ru/contacts)) — без телефона пароль
-   приложения не создать.
-2. Откройте почту (e.mail.ru).
-3. В левом нижнем углу: **Настройки** → **Все настройки** →
-   **Безопасность** → **[Пароли для внешних приложений](https://account.mail.ru/user/2-step-auth/passwords/)**.
-4. Нажмите **Создать**, дайте паролю понятное название (например, «mailnotify»).
-5. **Продолжить** → выберите тип протокола **«Полный доступ к Почте»** →
-   **Продолжить**.
-6. Скопируйте сгенерированный пароль — он пойдёт в `config.toml`
-   (`password`). Основной пароль от почты использовать нельзя.
+1. Создаёте бота через @BotFather и получаете токен (см. ниже, по шагам).
+2. Запускаете `mailnotify onboard` (или просто `mailnotify` — если `config.toml`
+   ещё нет, мастер запустится автоматически).
+3. Демон следит за IMAP-ящиком и шлёт уведомления о новых письмах в ваш чат.
 
-Пароль можно удалить в том же разделе («Настройки → Все настройки →
-Безопасность → Пароли для внешних приложений»).
+Секреты (токен бота, пароли ящиков) в логах и в отладочном выводе маскируются.
 
-## 2. Создание Telegram-бота
+### Как завести бота (BotFather, по шагам)
 
-1. В Telegram найдите **@BotFather** и отправьте ему команду `/newbot`.
-2. Следуйте инструкциям: укажите название бота, затем уникальный username
-   (должен заканчиваться на `bot`).
-3. BotFather выдаст токен вида `1234567890:AAE...` — это и есть
-   `telegram.bot_token`. Относитесь к токену как к секрету.
-4. **Напишите боту любое сообщение** (например, `/start`) — это нужно, если
-   вы оставляете `chat_id` пустым: демон определит чат последнего входящего
-   сообщения через `getUpdates`.
-5. Альтернатива: узнайте свой chat_id вручную (например, у бота @userinfobot)
-   и укажите его в конфиге — тогда `getUpdates` не потребуется.
+1. Откройте в Telegram **@BotFather** — официальный бот для создания ботов.
+2. Отправьте команду **/newbot**.
+3. Укажите **имя бота** — отображаемое имя (может быть любым).
+4. Укажите **username** — уникальное имя, заканчивающееся на `bot`
+   (например, `my_mail_notify_bot`).
+5. BotFather пришлёт **токен бота** — строка вида `123456789:AAH...`.
+   Скопируйте его.
+6. Рекомендуется: отправьте @BotFather команду **/deleteWebhook** — чтобы
+   автоопределение `chat_id` через `getUpdates` не натолкнулось на 409.
 
-> **Внимание: 409 Conflict.** Если у бота установлен webhook или `getUpdates`
-> опрашивает другой клиент (например, ваше собственное приложение или другой
-> экземпляр утилиты), автоопределение chat_id вернёт ошибку 409 Conflict и
-> чат определён не будет. В этом случае рекомендуется указать `chat_id`
-> явно в `config.toml`.
+Что делать с токеном: ввести его в мастере настройки (`mailnotify onboard`)
+или прописать в `config.toml` в блок `[telegram]` (`bot_token`).
 
-## 3. Настройка config.toml
+**Безопасность токена:**
 
-Скопируйте шаблон и заполните:
+- **Не публикуйте токен** (в чатах, репозиториях, скриншотах). Тот, у кого
+  есть токен, может читать всю переписку бота через `getUpdates` и отправлять
+  сообщения в чат.
+- **При утечке** — BotFather → `/revoke`: старый токен перестанет работать,
+  выдайте новый.
+- `config.toml` добавлен в `.gitignore` — не коммитьте его. На Linux выставьте
+  права `chmod 600 config.toml` (мастер выставляет их сам).
+- **Один токен = один экземпляр демона.** Второй демон с тем же токеном будет
+  опрашивать `getUpdates` и получит 409 Conflict (плюс демон защищён лок-файлом
+  от второго экземпляра на этой же машине).
 
-```powershell
-Copy-Item config.example.toml config.toml
+### Как получить пароль приложения
+
+**Основной пароль от почты не сработает** — для IMAP-доступа нужен
+**пароль приложения**. Его можно отозвать в любой момент, не меняя основной
+пароль.
+
+- **Mail.ru**: [id.mail.ru](https://id.mail.ru) → «Безопасность» →
+  «Пароли приложений» → создать пароль для почтового клиента.
+- **Gmail**: аккаунт Google → «Безопасность» → включите «Двухшаговую
+  проверку» (без неё паролей приложений нет) → «Пароли приложений».
+  Дополнительно в веб-версии Gmail включите IMAP: «Настройки» →
+  «Пересылка и POP/IMAP» → «Включить IMAP».
+- **Yandex**: Яндекс ID ([id.yandex.ru](https://id.yandex.ru)) →
+  «Безопасность» → «Пароли приложений». Также в настройках почты разрешите
+  доступ по IMAP.
+- **Outlook/Hotmail**: ⚠️ честное предупреждение — личные аккаунты Microsoft
+  с сентября 2024 не принимают basic auth (пароль) — только XOAUTH2, который
+  `mailnotify` не поддерживает. Пресет `outlook` может не удаться для личных
+  аккаунтов. Корпоративные аккаунты с включённым basic auth — да.
+- **Custom IMAP**: хост и порт выдаёт ваш провайдер почты или хостинг
+  (обычно вида `imap.example.com`, порт 993, TLS). Пример блока:
+
+  ```toml
+  [[mailboxes]]
+  name = "work"
+  provider = "custom"
+  host = "imap.example.com"
+  port = 993
+  username = "user@example.com"
+  password = "APP_PASSWORD"
+  ```
+
+### Установка и запуск
+
+#### Установка через инсталлятор (.exe)
+
+Готовый установщик: `mailnotify-setup-<версия>.exe` — скачайте в GitHub
+Releases: https://github.com/vampiresurviv0r/mailnotify/releases/latest
+(скрипты сборки инсталлятора в репозиторий не входят).
+
+Установка per-user, без UAC; каталог по умолчанию —
+`%LOCALAPPDATA%\Programs\mailnotify` (можно изменить). Визард:
+
+1. **Язык** — Русский или English.
+2. **Приветствие** — краткое описание демона.
+3. **Директория установки**.
+4. **Дополнительные задачи** — чекбокс «Запускать MailNotify при входе в
+   систему (автозапуск)», по умолчанию выключен.
+5. **Установка** → предложение поставить звёздочку на GitHub (появится после
+   создания репозитория) → финиш с чекбоксом «Запустить MailNotify»
+   (отмечен по умолчанию).
+
+Демон — консольное приложение: при первом запуске (если `config.toml` ещё
+нет) откроется мастер настройки, окно демона будет видно.
+
+Удаление: uninstaller (Параметры → «Приложения и возможности») удаляет
+задачу автозапуска только если её добавлял инсталлятор. `config.toml`,
+state-файл и логи при установке и удалении НЕ трогаются.
+
+> **SmartScreen.** Инсталлятор не подписан цифровой подписью: Windows может
+> показать «Система защитила ваш ПК… Неизвестный издатель» — нажмите
+> «Подробнее» → «Выполнить в любом случае».
+
+#### Сборка из исходников
+
+Проект на Rust (edition 2021). Соберите релиз:
+
 ```
-
-Поля:
-
-| Поле | Описание |
-|---|---|
-| `telegram.bot_token` | Токен бота от @BotFather (обязательно). |
-| `telegram.chat_id` | Чат для уведомлений. Можно не указывать или оставить пустым — тогда определится автоматически (см. предупреждение про 409 выше). Допустимо целое число или строка-число. |
-| `mailboxes` (массив `[[mailboxes]]`) | Ящики. Поля: `name` (произвольное имя), `host`, `port` (по умолчанию 993), `username` (полный email), `password` (пароль приложения), `folder` (по умолчанию `INBOX`). Блоков может быть несколько. |
-| `filter.senders` | Whitelist отправителей (массив строк). С «@» — точное совпадение адреса, без «@» — подстрока в заголовке From. Пустой список — уведомления отправляться не будут. |
-| `settings.preview_chars` | Длина превью в символах (по умолчанию 300), обрезка с «…». **Не более 3500** (лимит сообщения Telegram) — при большем значении конфиг не пройдёт проверку. |
-| `settings.reconnect_delay_secs` | Минимальная задержка между попытками переподключения к IMAP (по умолчанию 60, **не меньше 1** — нулевая задержка запрещена, иначе шторм переподключений). Фактический цикл переподключений включает также время самой попытки подключения (на тестовой платформе ~2 с оверхеда на попытку). |
-| `settings.log_file` | Файл лога (по умолчанию `mailnotify.log`, относительный путь — от каталога запуска). Пустая строка не допускается. |
-
-Пример:
-
-```toml
-[telegram]
-bot_token = "1234567890:AAE..."
-chat_id = ""
-
-[[mailboxes]]
-name = "main"
-host = "imap.mail.ru"
-port = 993
-username = "my_login@mail.ru"
-password = "пароль-приложения"
-folder = "INBOX"
-
-[filter]
-senders = [
-    "friend@example.com",
-    "Рассылка",
-]
-
-[settings]
-preview_chars = 300
-reconnect_delay_secs = 60
-log_file = "mailnotify.log"
-```
-
-**Безопасность:** `config.toml` содержит пароль — он добавлен в `.gitignore`
-и не должен попадать в репозиторий. В репозитории есть только шаблон
-`config.example.toml` с плейсхолдерами. Ошибки разбора конфига печатаются
-без снаппета строки — только позиция и краткая причина.
-
-## 4. Сборка
-
-```powershell
 cargo build --release
 ```
 
-Исполняемый файл: `target\release\mailnotify.exe`.
+Исполняемый файл: `target/release/mailnotify` (на Windows — `.exe`).
 
-## 5. Первый запуск
+> **Windows без MSVC.** Используется toolchain `x86_64-pc-windows-gnu`
+> (rustup override). TLS-стек: `rustls` (через `reqwest`) и `schannel`
+> (через `native-tls` у криейта `imap`) — оба собираются под GNU без MSVC
+> Build Tools.
 
-1. Положите заполненный `config.toml` рядом с `mailnotify.exe`
-   (или укажите путь явно: `mailnotify.exe -c C:\path\to\config.toml`).
-2. Запустите: `.\target\release\mailnotify.exe` (или `mailnotify.exe`).
-3. Смотрите лог: в консоли и в `mailnotify.log`.
-4. Если `chat_id` пуст — напишите боту любое сообщение; демон подхватит чат
-   сам (первая попытка — через 10 с после старта, далее с бэк-оффом; пока чат
-   не определён, уведомления о новых письмах пропускаются, и в логе есть
-   пояснение).
-5. Проверка: отправьте письмо от отправителя из whitelist — придёт уведомление
-   вида «📬 Новое письмо — … / От: … / Тема: … / текст».
-6. Остановка — Ctrl+C (демон досылает уже полученные уведомления и завершается).
+#### Мастер настройки (TUI)
 
-Аргументы командной строки: `-c/--config <путь>`; по умолчанию берётся
-`config.toml` рядом с исполняемым файлом. `-h/--help` — справка.
+```
+mailnotify onboard
+```
 
-> **Где видеть ошибки запуска.** Ошибки, произошедшие до инициализации
-> логера (отсутствие/битый `config.toml`, занятый порт второго экземпляра),
-> печатаются только в stderr/консоли — при запуске через Task Scheduler их
-> не увидеть. Поэтому первый запуск всегда делайте вручную из консоли.
+(либо просто `mailnotify` — если `config.toml` ещё нет, демон автоматически
+запустит мастер). Мастер — это TUI-опросник (ratatui + crossterm): каждый шаг
+объясняется на выбранном языке, переход на следующий — по **Enter**, выход —
+**Esc**.
 
-## 6. Автозапуск при входе (Task Scheduler)
+Шаги:
 
-Используйте `install-autostart.ps1`:
+1. **Язык** — Русский или English (стрелками, Enter — далее).
+2. **Режим фильтра** — `whitelist` (уведомлять только из списка) или
+   `blacklist` (обо всех, кроме списка).
+3. **Токен бота** — введите токен, полученный от @BotFather (вводится скрыто;
+   подсказка по созданию бота — на самом шаге).
+4. **Почта** — выберите провайдера (mail.ru / gmail / yandex / outlook) или
+   `custom` (тогда дополнительно спросит хост и порт); затем ваш email-адрес.
+5. **Пароль приложения** — «пароль приложения» почтового провайдера (НЕ
+   основной пароль). Вводится скрыто.
+6. **Адреса** — для whitelist: отправители, о которых уведомлять; для
+   blacklist: адреса, о которых НЕ уведомлять. Через запятую.
+7. **Подтверждение** — проверьте сводку; Enter — сохранить `config.toml`
+   (с бэкапом старого и атомарной записью) и запустить демон.
+
+#### Ручной config.toml
+
+Скопируйте пример и заполните:
+
+```
+cp config.example.toml config.toml
+```
+
+Минимальный набор: `[telegram]` с `bot_token` (и опционально `chat_id`),
+блок `[[mailboxes]]`, `[filter]`, `[settings]`. На Linux: `chmod 600 config.toml`.
+Запуск: `mailnotify [-c путь_к_config.toml]` (по умолчанию берётся `config.toml`
+рядом с исполняемым файлом).
+
+#### Автозапуск
+
+**Windows** — скрипт `install-autostart.ps1` регистрирует задачу в Планировщике
+задач (Task Scheduler) на запуск при входе в систему. Запустите от имени
+пользователя, который будет использовать демон:
 
 ```powershell
-.\install-autostart.ps1 -ExePath "C:\путь\к\mailnotify.exe" -ConfigPath "C:\путь\к\config.toml"
+.\install-autostart.ps1 -ExePath "C:\mailnotify\target\release\mailnotify.exe" -ConfigPath "C:\mailnotify\config.toml"
+# удалить задачу:
+.\install-autostart.ps1 -Uninstall
 ```
 
-Что делает скрипт:
+Через инсталлятор (.exe) автозапуск настраивается чекбоксом на этапе
+«Выбор дополнительных задач»: задача `MailNotify` в Планировщике задач (тот
+же механизм — Task Scheduler, запуск при входе, без elevation). Uninstaller
+удаляет её при удалении, если задачу добавлял инсталлятор. Скрипт
+install-autostart.ps1 — ручной вариант (например, для установки из
+исходников или с произвольным путём к `config.toml`).
 
-- регистрирует задачу `MailNotify` с триггером «При входе в систему»
-  (текущий пользователь; учётка подбирается автоматически — сначала
-  `ДОМЕН\пользователь`, при неудаче — короткое имя; без прав администратора);
-- рабочий каталог задачи — каталог с exe (там создаётся файл лога);
-- проверяет записываемость каталога exe и предупреждает, если он недоступен
-  (например, для Program Files лог может не сохраниться);
-- при падении процесса задача перезапускается (3 попытки, интервал 1 мин);
-- ограничение по времени выполнения снято (демон работает постоянно).
+**Linux** — systemd user-unit. Положите файл
+`~/.config/systemd/user/mailnotify.service`:
 
-Полезное:
+```ini
+[Unit]
+Description=mailnotify — демон IMAP → Telegram
+After=network-online.target
+Wants=network-online.target
 
-```powershell
-Get-ScheduledTask -TaskName MailNotify        # проверить задачу
-Start-ScheduledTask -TaskName MailNotify      # запустить прямо сейчас
-.\install-autostart.ps1 -Uninstall            # удалить задачу
+[Service]
+Type=simple
+WorkingDirectory=%h/mailnotify
+ExecStart=%h/mailnotify/target/release/mailnotify -c %h/mailnotify/config.toml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
 ```
 
-Если регистрация не удалась из-за нехватки прав — запустите PowerShell
-от имени администратора. Если PowerShell запрещает запуск скриптов
-(«выполнение сценариев отключено»), запустите так:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install-autostart.ps1 -ExePath "..." -ConfigPath "..."
-```
-
-## 7. Просмотр логов
-
-Лог дублируется в stdout и в файл `settings.log_file` (по умолчанию
-`mailnotify.log` в каталоге запуска). Метки времени — местные.
-
-Хвост лога в реальном времени:
-
-```powershell
-Get-Content -Wait -Tail 50 mailnotify.log
-```
-
-Если в Windows PowerShell 5.1 кириллица отображается кракозябрами,
-добавьте `-Encoding UTF8` (файл пишется в UTF-8 с BOM):
-
-```powershell
-Get-Content -Wait -Tail 50 -Encoding UTF8 mailnotify.log
-```
-
-## Ограничения
-
-- **Дедупликация только в рамках работающего процесса.** `last_uid` хранится
-  в памяти воркера; после перезапуска демона все существующие письма
-  считаются «старыми» и молча пропускаются — включая письма, пришедшие,
-  пока демон был выключен. Файла состояния нет намеренно.
-- **Потеря уведомлений при недоступности Telegram.** Если все 3 попытки
-  `sendMessage` не удались, уведомление о письме теряется (письмо остаётся
-  непрочитанным на сервере — в почтовом клиенте вы его увидите). Очереди
-  отложенных уведомлений нет.
-- **«Чёрная дыра» сети.** Крейт `imap` не даёт поставить read timeout на
-  команды вне IDLE: если TCP-соединение установлено, но сервер не отвечает,
-  воркер может зависнуть на чтении неопределённо долго (возврат к работе —
-  когда соединение порвёт сама ОС/сервер). Внутри IDLE таймаут есть (20 мин)
-  — после него управление возвращается циклу. Демон при этом не падает.
-- Пока `chat_id` не определён (боту не писали либо 409 Conflict),
-  уведомления о новых письмах пропускаются (в логе — инструкция и причина).
-- Ctrl+C прерывает демон сразу после досылки накопленных уведомлений:
-  IMAP-соединение может оборваться без штатного logout — сервер закрывает
-  его сам.
-- Разбор MIME покрыты частые случаи (text/plain, text/html, вложения,
-  кодировки через charset письма); экзотические MIME-структуры могут дать
-  «(без текста)».
-
-## Структура проекта
+Далее:
 
 ```
-mailnotify/
-├── Cargo.toml
-├── config.example.toml      # шаблон конфига (плейсхолдеры)
-├── .gitignore               # /target, /config.toml, *.log
-├── README.md
-├── install-autostart.ps1    # автозапуск через Task Scheduler
-└── src/
-    ├── main.rs              # точка входа, цикл событий, логгер, обрезка уведомлений
-    ├── config.rs            # загрузка и проверка config.toml
-    ├── imap_mail.rs         # IMAP-воркеры: IDLE, переподключение, новые письма
-    ├── telegram.rs          # Bot API: sendMessage с ретраями, getUpdates, экранирование
-    ├── filter.rs            # whitelist отправителей
-    └── render.rs            # разбор MIME, превью, обрезка
+systemctl --user daemon-reload
+systemctl --user enable --now mailnotify
+journalctl --user -u mailnotify -f     # смотреть логи
 ```
 
-## Тесты
+Чтобы демон работал и без активного входа в систему, включите linger:
+`sudo loginctl enable-linger $USER`.
 
-```powershell
+### Whitelist/blacklist, папки и пресеты
+
+- **Режим фильтра** (`filter.mode`): `whitelist` (уведомлять только о
+  совпавших отправителях; по умолчанию) или `blacklist` (обо всех, КРОМЕ
+  совпавших; пустой список = обо всех).
+- **Правила записей `filter.senders`**:
+  - запись с «@» (или разборная как адрес, напр. «Иван <addr@x.ru>») —
+    точное совпадение адреса из заголовка From (без учёта регистра);
+  - иначе — подстрока во всём заголовке From (имя или адрес).
+  - Внимание: в blacklist подстрочные правила вырезают целые категории
+    отправителей (напр. «Рассылка») — для blacklist лучше использовать
+    точные адреса.
+- **Папки** (`folder`): строка («INBOX») или массив строк
+  (`["INBOX", "Social", "Newsletters"]`). Mail.ru раскладывает письма по
+  подпапкам — можно наблюдать несколько папок, по одной на блок
+  `[[mailboxes]]`.
+- **Пресеты провайдеров** (`provider`): `mail.ru`, `gmail`, `yandex`,
+  `outlook` дают дефолтный хост; `custom` (или явный `host`) — свой сервер.
+  Явный `host`/`port` перекрывает пресет. Порт по умолчанию 993 (IMAP поверх
+  SSL).
+
+### Траблшутинг
+
+- **chat_id не определился.** Напишите боту любое сообщение — демон определит
+  чат автоматически (пополлинг `getUpdates` с бэк-оффом). Если не помогает —
+  задайте `chat_id` явно в `[telegram]`. Ошибка **409 Conflict** означает:
+  у бота установлен webhook (лечится `/deleteWebhook` в BotFather) или
+  `getUpdates` опрашивает другой клиент (второй демон с тем же токеном).
+  Демон печатает крупное предупреждение при автопривязке: если боту раньше
+  вас напишет третье лицо, привязка могла уйти в его чат — задавайте `chat_id`
+  явно.
+- **429 Too Many Requests.** Демон сам ретраит: бэк-офф + `retry_after` из
+  ответа Telegram (ограничен сверху 30 секундами). Если 429 повторяются — не
+  запускайте второй демон с тем же токеном и проверьте, нет ли шторма писем.
+- **Не приходят уведомления.** Проверьте: (1) `filter.mode = whitelist` при
+  пустом `senders` — так уведомления не приходят (демон пишет об этом в лог);
+  (2) не запущен ли второй экземпляр (лок-файл, демон завершится с кодом 2);
+  (3) совпадает ли адрес отправителя с правилами фильтра; (4) лог
+  `mailnotify.log`.
+- **Где логи и как читать.** Демон пишет в stdout и в файл `log_file`
+  (по умолчанию `mailnotify.log`, относительный путь — от каталога запуска).
+  На Windows под Task Scheduler рабочий каталог задаёт скрипт
+  `install-autostart.ps1`. Лог содержит PII (см. «Ограничения») и не
+  ротируется.
+- **Firewall/прокси.** Демону нужен исходящий доступ к IMAP-серверу (порт
+  993) и к Telegram Bot API (HTTPS, порт 443). Прокси для IMAP не
+  поддерживается — при блокировке откройте прямой доступ.
+- **Токен утёк.** BotFather → `/revoke`, затем обновите `bot_token` в
+  `config.toml` и перезапустите демон.
+
+### FAQ
+
+- **Почта покидает компьютер?** Нет. Демон подключается к IMAP-серверу и
+  Telegram API напрямую с вашей машины; посредников нет.
+- **Нужен ли сервер/VPS?** Нет. Демон работает на вашем ПК; бот создаётся
+  через @BotFather бесплатно.
+- **Можно несколько ящиков?** Да: сколько угодно блоков `[[mailboxes]]`
+  (разные ящики или разные папки одного).
+- **Можно использовать основной пароль почты?** Нет — только «пароль
+  приложения» (см. выше).
+- **Как отвязаться от бота?** Удалите задачу автозапуска, остановите демон и
+  отзовите токен в BotFather (`/revoke` или удаление бота через /deletebot).
+
+### Ограничения и безопасность
+
+- **Outlook.** Личные аккаунты Microsoft с сентября 2024 не принимают basic
+  auth (пароль) — только XOAUTH2, который `mailnotify` не поддерживает.
+  Пресет `outlook` может не удаться для личных аккаунтов (корпоративные
+  аккаунты с включённым basic auth — да). При выборе Outlook демон печатает
+  предупреждение.
+- **PII в логах и в чате.** Лог содержит отправителей и темы писем и
+  **не ротируется** — защитите файл подходящими правами доступа. Кроме того,
+  превью письма (~300 символов текста по умолчанию) уходит в чат бота: при
+  ошибочной привязке (см. предупреждение про `chat_id` выше) это утечка PII в
+  чат третьего лица.
+- **Файлы состояния/секретов.** `config.toml` (токен, пароли),
+  `mailnotify-state.json` (прогресс чтения), `*.log`, бэкапы `*.toml.bak` —
+  в `.gitignore`, в репозиторий не попадают. На Linux держите права 0600.
+- **chat_id и автопривязка.** Если `chat_id` не задан в `[telegram]`, демон
+  определяет его через getUpdates, **привязываясь только к последнему
+  private-чату** (группы/каналы игнорируются). Пока чат не определён,
+  уведомления пропускаются (пишется в лог), а прогресс чтения ящика при этом
+  сдвигается — письма, пришедшие в этот промежуток, повторно не уведомятся.
+  **Чтобы не потерять уведомления и не привязаться не к тому чату, задайте
+  `chat_id` явно в конфиге.**
+- **Фильтр — не аутентификация отправителя.** Фильтр отправителей
+  (whitelist/blacklist) сверяется с заголовком `From`, который легко
+  подделать — это свойство самой почты, а не ошибка mailnotify.
+  Не полагайтесь на фильтр как на средство безопасности; это удобный инструмент
+  для отбора уведомлений.
+- **UIDVALIDITY.** Если сервер не возвращает UIDVALIDITY, демон деградирует с
+  предупреждением (дедупликация может быть неточной), а не уходит в
+  бесконечное переподключение.
+- **IDLE.** Если сервер не поддерживает IDLE, воркер деградирует до
+  периодического поллинга (каждые 60 сек), а не в бесконечный цикл
+  переподключений.
+- **Огромные письма.** Фетч письма ограничен: превью берётся частичным
+  фетчем; полный фетч — только если письмо укладывается в бюджет
+  (иначе превью помечается как обрезанное). Защита от DoS.
+
+### Структура проекта
+
+```
+src/
+  main.rs        — точка входа, CLI (демон/onboard), цикл отправки
+  config.rs      — загрузка и проверка config.toml (провайдеры, фильтр)
+  filter.rs      — фильтр отправителей (whitelist/blacklist)
+  imap_mail.rs   — IMAP-воркеры (IDLE/поллинг, фетч, дедупликация)
+  render.rs      — разбор письма (MIME) и превью
+  notify.rs      — форматирование уведомления (Telegram HTML)
+  state.rs       — персистентный прогресс чтения (last_uid/uidvalidity)
+  telegram.rs    — клиент Telegram Bot API (sendMessage, getUpdates)
+  onboard.rs     — TUI-мастер настройки (ratatui + crossterm)
+config.example.toml — пример конфига демона
+install-autostart.ps1 — регистрация автозапуска в Windows
+```
+
+### Тесты
+
+```
 cargo test
 ```
 
-Юнит-тесты покрывают: фильтр отправителей (точное/подстрочное совпадение,
-регистр, группы адресов), обрезку превью и HTML→текст, разбор MIME
-(quoted-printable, encoded-word темы, вложения), загрузку конфига из примера,
-дефолты и проверку диапазонов (`preview_chars`, `reconnect_delay_secs`,
-пустой `log_file`), отсутствие снаппета строки в сообщениях об ошибках TOML,
-обрезку текста уведомления до лимита Telegram без «висящих» сущностей,
-экранирование HTML, извлечение chat_id и его типа из getUpdates,
-классификацию ошибок для ретраев, формат временных меток.
+---
+
+## English
+
+### What is this and how it works
+
+`mailnotify` is an open-source connector **"any mail → Telegram bot"**: a
+daemon on your computer watches your IMAP mailbox and sends you a
+notification about new mail in Telegram through your own bot.
+
+- Connects to your mailbox over IMAP (provider presets **mail.ru, gmail,
+  yandex, outlook** or any custom server — `custom`).
+- Filters mail by sender list (**whitelist** or **blacklist**).
+- Sends a notification about new mail (sender, subject, text preview) to your
+  chat with the Telegram bot.
+
+**Everything happens on your computer.** The daemon connects to the mail
+server and to the Telegram Bot API directly from your machine — your mail
+never leaves your computer and goes through no third-party servers. You
+create the bot yourself via @BotFather — it is free and there is nothing to
+host: the "own bot" model was chosen instead of a shared hub so that no user
+needs a server.
+
+How it works:
+
+1. Create a bot via @BotFather and get a token (steps below).
+2. Run `mailnotify onboard` (or just `mailnotify` — if there is no
+   `config.toml` yet, the wizard starts automatically).
+3. The daemon watches your IMAP mailbox and sends notifications about new
+   mail to your chat.
+
+Secrets (bot token, mailbox passwords) are masked in logs and debug output.
+
+### How to create a bot (BotFather, step by step)
+
+1. Open **@BotFather** in Telegram — the official bot for creating bots.
+2. Send the **/newbot** command.
+3. Enter the **bot name** — the display name (anything you like).
+4. Enter the **username** — a unique name ending in `bot`
+   (e.g. `my_mail_notify_bot`).
+5. BotFather replies with the **bot token** — a string like
+   `123456789:AAH...`. Copy it.
+6. Recommended: send **/deleteWebhook** to @BotFather — so that
+   automatic `chat_id` detection via `getUpdates` does not hit a 409.
+
+What to do with the token: enter it in the setup wizard
+(`mailnotify onboard`) or put it in `config.toml` in the `[telegram]` block
+(`bot_token`).
+
+**Token security:**
+
+- **Never publish the token** (in chats, repositories, screenshots). Anyone
+  holding the token can read the bot's entire conversation via `getUpdates`
+  and send messages to the chat.
+- **On leak** — BotFather → `/revoke`: the old token stops working, issue a
+  new one.
+- `config.toml` is in `.gitignore` — do not commit it. On Linux set the
+  permissions `chmod 600 config.toml` (the wizard does it for you).
+- **One token = one daemon instance.** A second daemon with the same token
+  will poll `getUpdates` and get a 409 Conflict (plus the daemon is
+  protected by a lock file against a second instance on the same machine).
+
+### How to get an app password
+
+**Your main mail password will NOT work** — IMAP access requires an
+**app password**. It can be revoked at any time without changing your main
+password.
+
+- **Mail.ru**: [id.mail.ru](https://id.mail.ru) → "Security" →
+  "App passwords" → create a password for a mail client.
+- **Gmail**: Google Account → "Security" → enable "2-Step Verification"
+  (without it there are no app passwords) → "App passwords". Additionally,
+  enable IMAP in Gmail web: "Settings" → "Forwarding and POP/IMAP" →
+  "Enable IMAP".
+- **Yandex**: Yandex ID ([id.yandex.ru](https://id.yandex.ru)) →
+  "Security" → "App passwords". Also allow IMAP access in your mail
+  settings.
+- **Outlook/Hotmail**: ⚠️ honest warning — Microsoft personal accounts since
+  September 2024 do not accept basic auth (password) — only XOAUTH2, which
+  `mailnotify` does not support. The `outlook` preset may not work for
+  personal accounts. Corporate accounts with basic auth enabled — yes.
+- **Custom IMAP**: the host and port are provided by your mail provider or
+  hosting (typically something like `imap.example.com`, port 993, TLS).
+  Example block:
+
+  ```toml
+  [[mailboxes]]
+  name = "work"
+  provider = "custom"
+  host = "imap.example.com"
+  port = 993
+  username = "user@example.com"
+  password = "APP_PASSWORD"
+  ```
+
+### Install and run
+
+#### Install via installer (.exe)
+
+Ready-made installer: `mailnotify-setup-<version>.exe` — download from GitHub
+Releases: https://github.com/vampiresurviv0r/mailnotify/releases/latest
+(installer build scripts are not part of the repository).
+
+Per-user install, no UAC; default directory —
+`%LOCALAPPDATA%\Programs\mailnotify` (changeable). The wizard:
+
+1. **Language** — Русский or English.
+2. **Welcome** — a short description of the daemon.
+3. **Destination location**.
+4. **Additional tasks** — "Run MailNotify at system login (autostart)"
+   checkbox, off by default.
+5. **Install** → an offer to star the project on GitHub (appears once the
+   repository is created) → the finish page with the "Launch MailNotify"
+   checkbox (checked by default).
+
+The daemon is a console application: on the first launch (if there is no
+`config.toml` yet) the setup wizard opens; the daemon window is visible.
+
+Uninstall: the uninstaller (Settings → "Apps and features") removes the
+autostart task only if it was added by the installer. `config.toml`, the
+state file and logs are NOT touched during install/uninstall.
+
+> **SmartScreen.** The installer is not code-signed: Windows may show
+> "Windows protected your PC… Unknown publisher" — click "More info" →
+> "Run anyway".
+
+#### Build from source
+
+The project is Rust (edition 2021). Build a release:
+
+```
+cargo build --release
+```
+
+Binary: `target/release/mailnotify` (`.exe` on Windows).
+
+> **Windows without MSVC.** Uses the `x86_64-pc-windows-gnu` toolchain (rustup
+> override). TLS stack: `rustls` (via `reqwest`) and `schannel` (via
+> `native-tls` in the `imap` crate) — both build under GNU without MSVC Build
+> Tools.
+
+#### Setup wizard (TUI)
+
+```
+mailnotify onboard
+```
+
+(or just `mailnotify` — if there is no `config.toml` yet, the daemon starts
+the wizard automatically). The wizard is a TUI questionnaire (ratatui +
+crossterm): each step is explained in the chosen language, advance with
+**Enter**, quit with **Esc**.
+
+Steps:
+
+1. **Language** — Русский or English (arrows to select, Enter to continue).
+2. **Filter mode** — `whitelist` (notify only about listed senders) or
+   `blacklist` (about everyone except the list).
+3. **Bot token** — enter the token received from @BotFather (entered hidden;
+   the step itself shows how to create a bot).
+4. **Mail** — pick a provider (mail.ru / gmail / yandex / outlook) or
+   `custom` (then it also asks for host and port); then your email address.
+5. **App password** — your mail provider's "app password" (NOT your main
+   password). Entered hidden.
+6. **Addresses** — for whitelist: senders to notify about; for blacklist:
+   addresses NOT to notify about. Comma-separated.
+7. **Confirmation** — review the summary; Enter — save `config.toml`
+   (with a backup of the old one and an atomic write) and start the daemon.
+
+#### Manual config.toml
+
+Copy the example and fill it in:
+
+```
+cp config.example.toml config.toml
+```
+
+Minimal set: `[telegram]` with `bot_token` (and optionally `chat_id`),
+a `[[mailboxes]]` block, `[filter]`, `[settings]`. On Linux:
+`chmod 600 config.toml`. Run: `mailnotify [-c path/to/config.toml]`
+(by default `config.toml` next to the executable is used).
+
+#### Autostart
+
+**Windows** — the `install-autostart.ps1` script registers a Task Scheduler
+task to run on login. Run it as the user who will use the daemon:
+
+```powershell
+.\install-autostart.ps1 -ExePath "C:\mailnotify\target\release\mailnotify.exe" -ConfigPath "C:\mailnotify\config.toml"
+# remove the task:
+.\install-autostart.ps1 -Uninstall
+```
+
+Via the installer (.exe), autostart is configured by a checkbox on the
+"Select Additional Tasks" step: a `MailNotify` Task Scheduler task (the same
+mechanism — Task Scheduler, run at logon, no elevation). The uninstaller
+removes it on uninstall if the installer added the task. The
+install-autostart.ps1 script remains the manual option (e.g. for source
+builds or a custom `config.toml` path).
+
+**Linux** — systemd user-unit. Put the file
+`~/.config/systemd/user/mailnotify.service`:
+
+```ini
+[Unit]
+Description=mailnotify — IMAP → Telegram daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/mailnotify
+ExecStart=%h/mailnotify/target/release/mailnotify -c %h/mailnotify/config.toml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+Then:
+
+```
+systemctl --user daemon-reload
+systemctl --user enable --now mailnotify
+journalctl --user -u mailnotify -f     # watch the logs
+```
+
+To keep the daemon running without an active login session, enable linger:
+`sudo loginctl enable-linger $USER`.
+
+### Whitelist/blacklist, folders and presets
+
+- **Filter mode** (`filter.mode`): `whitelist` (notify only about matching
+  senders; the default) or `blacklist` (about everyone EXCEPT matching ones;
+  empty list = about everyone).
+- **`filter.senders` entry rules**:
+  - an entry containing "@" (or parseable as an address, e.g.
+    "Ivan <addr@x.ru>") — exact match of the From address (case-insensitive);
+  - otherwise — a substring of the whole From header (name or address).
+  - Warning: in blacklist, substring rules cut out whole sender categories
+    (e.g. "Newsletter") — for blacklist, prefer exact addresses.
+- **Folders** (`folder`): a string ("INBOX") or an array of strings
+  (`["INBOX", "Social", "Newsletters"]`). Mail.ru sorts mail into subfolders —
+  you can watch several folders, one per `[[mailboxes]]` block.
+- **Provider presets** (`provider`): `mail.ru`, `gmail`, `yandex`,
+  `outlook` supply the default host; `custom` (or an explicit `host`) —
+  your own server. An explicit `host`/`port` overrides the preset. The port
+  defaults to 993 (IMAP over SSL).
+
+### Troubleshooting
+
+- **chat_id was not resolved.** Message the bot anything — the daemon
+  resolves the chat automatically (`getUpdates` polling with back-off). If
+  that does not help — set `chat_id` explicitly in `[telegram]`. A **409
+  Conflict** error means: the bot has a webhook (fix with `/deleteWebhook` in
+  BotFather) or `getUpdates` is polled by another client (a second daemon
+  with the same token). The daemon prints a prominent warning on automatic
+  binding: if a third party messages the bot before you, the binding may go
+  to their chat — set `chat_id` explicitly.
+- **429 Too Many Requests.** The daemon retries on its own: back-off +
+  `retry_after` from the Telegram response (capped at 30 seconds). If 429s
+  persist — do not run a second daemon with the same token, and check for a
+  storm of mail.
+- **No notifications arrive.** Check: (1) `filter.mode = whitelist` with an
+  empty `senders` — then no notifications come (the daemon logs it);
+  (2) whether a second instance is running (lock file, the daemon exits with
+  code 2); (3) whether the sender address matches the filter rules;
+  (4) the `mailnotify.log` log.
+- **Where are the logs and how to read them.** The daemon writes to stdout
+  and to the `log_file` (default `mailnotify.log`, relative to the launch
+  directory). On Windows under Task Scheduler the working directory is set
+  by the `install-autostart.ps1` script. The log contains PII (see
+  "Limitations") and is not rotated.
+- **Firewall/proxy.** The daemon needs outbound access to the IMAP server
+  (port 993) and to the Telegram Bot API (HTTPS, port 443). Proxies are not
+  supported for IMAP — if it is blocked, allow direct access.
+- **The token leaked.** BotFather → `/revoke`, then update `bot_token` in
+  `config.toml` and restart the daemon.
+
+### FAQ
+
+- **Does my mail leave my computer?** No. The daemon connects to the IMAP
+  server and the Telegram API directly from your machine; there are no
+  intermediaries.
+- **Do I need a server/VPS?** No. The daemon runs on your PC; the bot is
+  created via @BotFather for free.
+- **Can I use several mailboxes?** Yes: any number of `[[mailboxes]]` blocks
+  (different mailboxes or different folders of one).
+- **Can I use my main mail password?** No — an "app password" only (see
+  above).
+- **How do I unbind from the bot?** Remove the autostart task, stop the
+  daemon, and revoke the token in BotFather (`/revoke` or delete the bot via
+  /deletebot).
+
+### Limitations and security
+
+- **Outlook.** Microsoft personal accounts since September 2024 do not accept
+  basic auth (password) — only XOAUTH2, which `mailnotify` does not support.
+  The `outlook` preset may not work for personal accounts (corporate accounts
+  with basic auth enabled — yes). The daemon prints a warning when Outlook is
+  chosen.
+- **PII in logs and in chat.** The log contains senders and mail subjects and
+  is **not rotated** — protect the file with appropriate permissions.
+  Besides, the mail preview (~300 chars of text by default) goes to the bot
+  chat: with a wrong binding (see the `chat_id` warning above) this is a PII
+  leak into a third party's chat.
+- **State/secret files.** `config.toml` (token, passwords),
+  `mailnotify-state.json` (read progress), `*.log`, backups `*.toml.bak` —
+  in `.gitignore`, never committed. On Linux keep the permissions 0600.
+- **chat_id and auto-binding.** If `chat_id` is not set in `[telegram]`, the
+  daemon determines it via getUpdates, **binding only to the last private
+  chat** (groups/channels are ignored). Until the chat is resolved,
+  notifications are skipped (logged), while the mailbox read progress still
+  advances — mail that arrives in this window is not re-notified.
+  **To avoid losing notifications or binding to the wrong chat, set
+  `chat_id` explicitly in the config.**
+- **The filter is not sender authentication.** The sender filter
+  (whitelist/blacklist) checks the `From` header, which is easy to spoof —
+  this is a property of email itself, not a mailnotify bug. Do not rely on the
+  filter as a security measure; it is a convenience tool for selecting
+  notifications.
+- **UIDVALIDITY.** If the server does not return UIDVALIDITY, the daemon
+  degrades with a warning (deduplication may be inaccurate) instead of an
+  infinite reconnect loop.
+- **IDLE.** If the server does not support IDLE, the worker degrades to
+  periodic polling (every 60 sec) instead of an infinite reconnect loop.
+- **Huge mail.** Message fetching is limited: the preview uses a partial
+  fetch; a full fetch happens only if the message fits the budget (otherwise
+  the preview is marked as truncated). DoS protection.
+
+### Project structure
+
+```
+src/
+  main.rs        — entry point, CLI (daemon/onboard), send loop
+  config.rs      — config.toml loading and validation (providers, filter)
+  filter.rs      — sender filter (whitelist/blacklist)
+  imap_mail.rs   — IMAP workers (IDLE/polling, fetch, dedup)
+  render.rs      — mail (MIME) parsing and preview
+  notify.rs      — notification formatting (Telegram HTML)
+  state.rs       — persistent read progress (last_uid/uidvalidity)
+  telegram.rs    — Telegram Bot API client (sendMessage, getUpdates)
+  onboard.rs     — TUI setup wizard (ratatui + crossterm)
+config.example.toml — daemon config example
+install-autostart.ps1 — Windows autostart registration
+```
+
+### Tests
+
+```
+cargo test
+```

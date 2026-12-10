@@ -2,17 +2,20 @@
 
 use std::{collections::HashSet, path::Path};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 
 /// Максимально допустимая длина превью: итоговый текст уведомления
 /// ограничен лимитом Telegram (4096 символов), см. main.rs.
 pub const MAX_PREVIEW_CHARS: usize = 3500;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub telegram: TelegramConfig,
+    /// Telegram-бот: прямая доставка уведомлений в чат (standalone-режим —
+    /// единственный режим работы демона).
+    #[serde(default)]
+    pub telegram: Option<TelegramConfig>,
     pub mailboxes: Vec<MailboxConfig>,
     #[serde(default)]
     pub filter: FilterConfig,
@@ -20,7 +23,19 @@ pub struct Config {
     pub settings: Settings,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Debug без секретов: токен бота и пароли маскируются.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("telegram", &self.telegram)
+            .field("mailboxes", &self.mailboxes)
+            .field("filter", &self.filter)
+            .field("settings", &self.settings)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramConfig {
     /// Токен бота, выданный @BotFather.
@@ -32,6 +47,16 @@ pub struct TelegramConfig {
     /// Может быть задан целым числом или строкой.
     #[serde(default, deserialize_with = "deserialize_chat_id")]
     pub chat_id: Option<i64>,
+}
+
+/// Debug без секрета: токен бота маскируется.
+impl std::fmt::Debug for TelegramConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramConfig")
+            .field("bot_token", &"***")
+            .field("chat_id", &self.chat_id)
+            .finish()
+    }
 }
 
 /// chat_id может отсутствовать, быть пустой строкой, целым числом или строкой-числом.
@@ -63,36 +88,223 @@ where
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Пресет IMAP-провайдера: дефолтный хост подключения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    MailRu,
+    Gmail,
+    Yandex,
+    Outlook,
+    /// Любой сервер: хост задаётся явно.
+    Custom,
+}
+
+impl Provider {
+    /// Разобрать имя провайдера из конфига (без учёта регистра).
+    pub fn parse(name: &str) -> Option<Provider> {
+        match name.trim().to_lowercase().as_str() {
+            "mail.ru" | "mailru" | "mail" => Some(Provider::MailRu),
+            "gmail" | "google" => Some(Provider::Gmail),
+            "yandex" => Some(Provider::Yandex),
+            "outlook" | "office365" | "hotmail" => Some(Provider::Outlook),
+            "custom" | "" => Some(Provider::Custom),
+            _ => None,
+        }
+    }
+
+    /// Дефолтный хост пресета (None — для Custom).
+    pub fn default_host(self) -> Option<&'static str> {
+        match self {
+            Provider::MailRu => Some("imap.mail.ru"),
+            Provider::Gmail => Some("imap.gmail.com"),
+            Provider::Yandex => Some("imap.yandex.ru"),
+            Provider::Outlook => Some("outlook.office365.com"),
+            Provider::Custom => None,
+        }
+    }
+
+    /// Список имён для сообщений об ошибках.
+    pub const NAMES: &'static str = "mail.ru, gmail, yandex, outlook, custom";
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MailboxConfig {
     /// Произвольное имя ящика (используется в логах и уведомлениях).
     pub name: String,
-    pub host: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
+    /// Пресет провайдера (mail.ru, gmail, yandex, outlook, custom):
+    /// даёт дефолтный хост. Может отсутствовать.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Хост сервера. Если не задан — берётся из пресета провайдера.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Порт (по умолчанию 993 — IMAP поверх SSL).
+    #[serde(default)]
+    pub port: Option<u16>,
     /// Полный email-адрес (логин).
     pub username: String,
-    /// «Пароль приложения» Mail.ru.
+    /// «Пароль приложения» почтового провайдера (НЕ основной пароль).
     pub password: String,
-    #[serde(default = "default_folder")]
+    /// Папки для наблюдения: строка («INBOX») или массив строк.
+    /// По умолчанию — только INBOX. Дубликаты отбрасываются.
+    #[serde(default = "default_folders", deserialize_with = "deserialize_folders")]
+    pub folder: Vec<String>,
+}
+
+/// Debug без секрета: пароль приложения маскируется.
+impl std::fmt::Debug for MailboxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailboxConfig")
+            .field("name", &self.name)
+            .field("provider", &self.provider)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"***")
+            .field("folder", &self.folder)
+            .finish()
+    }
+}
+
+/// Значение поля folder по умолчанию: только INBOX.
+fn default_folders() -> Vec<String> {
+    vec!["INBOX".to_string()]
+}
+
+/// Поле folder принимает и строку, и массив строк (обратная совместимость
+/// со старыми конфигами); записи обрезаются, пустые отбрасываются,
+/// дубликаты удаляются.
+fn deserialize_folders<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    let entries = match value {
+        toml::Value::String(text) => vec![text],
+        toml::Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                toml::Value::String(text) => Ok(text),
+                other => Err(serde::de::Error::custom(format!(
+                    "folder: элемент массива должен быть строкой, получен: {other:?}"
+                ))),
+            })
+            .collect::<Result<Vec<String>, _>>()?,
+        other => {
+            return Err(serde::de::Error::custom(format!(
+                "folder должен быть строкой или массивом строк, получен: {other:?}"
+            )));
+        }
+    };
+    let mut folders: Vec<String> = Vec::new();
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(serde::de::Error::custom(
+                "folder содержит пустую запись",
+            ));
+        }
+        if !folders.iter().any(|existing| existing == trimmed) {
+            folders.push(trimmed.to_string());
+        }
+    }
+    if folders.is_empty() {
+        return Err(serde::de::Error::custom(
+            "folder не может быть пустым массивом",
+        ));
+    }
+    Ok(folders)
+}
+
+/// Ящик с разрешёнными хостом и портом (готов к подключению).
+/// Один экземпляр — одна папка (при нескольких папках resolve()
+/// возвращает по экземпляру на каждую).
+#[derive(Debug, Clone)]
+pub struct ResolvedMailbox {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
     pub folder: String,
+    /// Пресет провайдера (Custom, если не задан) — для предупреждений.
+    pub provider: Provider,
+}
+
+impl MailboxConfig {
+    /// Разрешить хост/порт и раскрутить список папок: явные значения имеют
+    /// приоритет над пресетом провайдера; при custom без host — ошибка.
+    /// Возвращает по экземпляру [`ResolvedMailbox`] на каждую папку.
+    pub fn resolve(&self) -> Result<Vec<ResolvedMailbox>> {
+        let provider = match self.provider.as_deref() {
+            Some(name) => Provider::parse(name).ok_or_else(|| {
+                anyhow!(
+                    "неизвестный провайдер \"{}\" в ящике \"{}\" (ожидалось: {})",
+                    name,
+                    self.name,
+                    Provider::NAMES
+                )
+            })?,
+            None => Provider::Custom,
+        };
+        let host = self
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_string)
+            .or_else(|| provider.default_host().map(str::to_string))
+            .ok_or_else(|| {
+                anyhow!(
+                    "ящик \"{}\": не задан host — укажите host или пресет провайдера ({})",
+                    self.name,
+                    Provider::NAMES
+                )
+            })?;
+        let port = self.port.unwrap_or_else(default_port);
+        Ok(self
+            .folder
+            .iter()
+            .map(|folder| ResolvedMailbox {
+                name: self.name.clone(),
+                host: host.clone(),
+                port,
+                username: self.username.clone(),
+                password: self.password.clone(),
+                folder: folder.clone(),
+                provider,
+            })
+            .collect())
+    }
 }
 
 fn default_port() -> u16 {
     993
 }
 
-fn default_folder() -> String {
-    "INBOX".to_string()
+/// Режим фильтра отправителей (filter.mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FilterMode {
+    /// Уведомлять только о отправителях из списка filter.senders.
+    #[default]
+    Whitelist,
+    /// Уведомлять обо всех, КРОМЕ отправителей из списка filter.senders.
+    Blacklist,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterConfig {
-    /// Whitelist отправителей:
+    /// Режим фильтра: "whitelist" (по умолчанию) или "blacklist".
+    #[serde(default)]
+    pub mode: FilterMode,
+    /// Список адресов:
     /// записи с «@» сопоставляются точно с адресом From,
     /// остальные — как подстрока заголовка From.
+    /// В режиме blacklist — адреса, о которых НЕ уведомлять.
+    /// Подстрочные правила действуют в обоих режимах (см. filter.rs).
     #[serde(default)]
     pub senders: Vec<String>,
 }
@@ -108,6 +320,10 @@ pub struct Settings {
     pub reconnect_delay_secs: u64,
     /// Файл логов (относительный путь — от каталога запуска).
     pub log_file: String,
+    /// Файл состояния (прогресс чтения last_uid/uidvalidity по ящикам);
+    /// относительный путь — от каталога запуска. Пишется демоном,
+    /// не должен попадать в git.
+    pub state_file: String,
 }
 
 impl Default for Settings {
@@ -116,6 +332,7 @@ impl Default for Settings {
             preview_chars: 300,
             reconnect_delay_secs: 60,
             log_file: "mailnotify.log".to_string(),
+            state_file: "mailnotify-state.json".to_string(),
         }
     }
 }
@@ -140,10 +357,32 @@ impl Config {
     }
 
     /// Проверка согласованности: нет ли пустых полей, дублей ящиков
-    /// и значений вне допустимых диапазонов.
+    /// и значений вне допустимых диапазонов. Блок [telegram] с bot_token
+    /// обязателен: демон работает со своим ботом (standalone).
     pub fn validate(&self) -> Result<()> {
-        if self.telegram.bot_token.trim().is_empty() {
-            bail!("telegram.bot_token пуст: укажите токен бота от @BotFather");
+        // Режим доставки: standalone — нужен [telegram] с токеном бота.
+        match &self.telegram {
+            Some(telegram) => {
+                if telegram.bot_token.trim().is_empty() {
+                    bail!("telegram.bot_token пуст: укажите токен бота от @BotFather");
+                }
+            }
+            None => {
+                bail!(
+                    "не задан [telegram]: укажите bot_token вашего бота \
+                     (создайте бота через @BotFather, см. README)"
+                );
+            }
+        }
+        // chat_id личного чата положителен; отрицательный/нулевой — ошибка
+        // конфига (иначе каждая отправка будет падать с 400 от Telegram).
+        if let Some(id) = self.telegram.as_ref().and_then(|tg| tg.chat_id) {
+            if id <= 0 {
+                bail!(
+                    "telegram.chat_id = {id}: id личного чата положительный — \
+                     укажите chat_id из getUpdates (см. README, «Траблшутинг»)"
+                );
+            }
         }
         if self.mailboxes.is_empty() {
             bail!("не задано ни одного ящика: добавьте блок [[mailboxes]]");
@@ -153,10 +392,8 @@ impl Config {
         for mailbox in &self.mailboxes {
             for (field, value) in [
                 ("name", &mailbox.name),
-                ("host", &mailbox.host),
                 ("username", &mailbox.username),
                 ("password", &mailbox.password),
-                ("folder", &mailbox.folder),
             ] {
                 if value.trim().is_empty() {
                     bail!("пустое поле \"{field}\" в ящиках");
@@ -165,18 +402,22 @@ impl Config {
             if !names.insert(mailbox.name.as_str()) {
                 bail!("дублирующееся имя ящика \"{}\"", mailbox.name);
             }
-            let key = format!(
-                "{}:{}:{}",
-                mailbox.host, mailbox.username, mailbox.folder
-            )
-            .to_lowercase();
-            if !keys.insert(key) {
-                bail!(
-                    "дублирующийся ящик {}:{} (папка \"{}\")",
-                    mailbox.host,
-                    mailbox.username,
-                    mailbox.folder
-                );
+            // Разрешение хоста/порта: ловит неизвестный провайдер и
+            // отсутствующий host (пресет custom без явного хоста).
+            for resolved in mailbox.resolve()? {
+                let key = format!(
+                    "{}:{}:{}",
+                    resolved.host, resolved.username, resolved.folder
+                )
+                .to_lowercase();
+                if !keys.insert(key) {
+                    bail!(
+                        "дублирующийся ящик {}:{} (папка \"{}\")",
+                        resolved.host,
+                        resolved.username,
+                        resolved.folder
+                    );
+                }
             }
         }
         if self.settings.preview_chars == 0 {
@@ -197,6 +438,9 @@ impl Config {
         if self.settings.log_file.trim().is_empty() {
             bail!("settings.log_file пуст: укажите путь к файлу логов");
         }
+        if self.settings.state_file.trim().is_empty() {
+            bail!("settings.state_file пуст: укажите путь к файлу состояния");
+        }
         if self.filter.senders.iter().any(|sender| sender.trim().is_empty()) {
             bail!("filter.senders содержит пустую запись");
         }
@@ -208,7 +452,7 @@ impl Config {
 ///
 /// Стандартный вывод toml содержит строку-снаппет («5 | password = ...»),
 /// которая могла повторить секрет; отбрасываем её.
-fn sanitize_toml_error(err: &toml::de::Error) -> String {
+pub(crate) fn sanitize_toml_error(err: &toml::de::Error) -> String {
     let text = err.to_string();
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= 1 {
@@ -237,16 +481,19 @@ mod tests {
     #[test]
     fn example_config_loads_and_validates() {
         let config = Config::load(&example_path()).expect("config.example.toml должен загружаться");
-        assert!(!config.telegram.bot_token.trim().is_empty());
+        assert!(!config.telegram.expect("[telegram] обязателен").bot_token.trim().is_empty());
         assert!(!config.mailboxes.is_empty());
         let mailbox = &config.mailboxes[0];
-        assert_eq!(mailbox.host, "imap.mail.ru");
-        assert_eq!(mailbox.port, 993);
-        assert_eq!(mailbox.folder, "INBOX");
+        let resolved = mailbox.resolve().unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].host, "imap.mail.ru");
+        assert_eq!(resolved[0].port, 993);
+        assert_eq!(resolved[0].folder, "INBOX");
         assert!(!config.filter.senders.is_empty());
         assert_eq!(config.settings.preview_chars, 300);
         assert_eq!(config.settings.reconnect_delay_secs, 60);
         assert_eq!(config.settings.log_file, "mailnotify.log");
+        assert_eq!(config.settings.state_file, "mailnotify-state.json");
     }
 
     #[test]
@@ -263,13 +510,16 @@ password = "secret"
 "#;
         let config: Config = toml::from_str(source).unwrap();
         config.validate().unwrap();
-        assert_eq!(config.telegram.chat_id, None);
-        assert_eq!(config.mailboxes[0].port, 993);
-        assert_eq!(config.mailboxes[0].folder, "INBOX");
+        assert_eq!(config.telegram.as_ref().unwrap().chat_id, None);
+        let resolved = config.mailboxes[0].resolve().unwrap();
+        assert_eq!(resolved[0].port, 993);
+        assert_eq!(resolved[0].folder, "INBOX");
         assert!(config.filter.senders.is_empty());
+        assert_eq!(config.filter.mode, FilterMode::Whitelist);
         assert_eq!(config.settings.preview_chars, 300);
         assert_eq!(config.settings.reconnect_delay_secs, 60);
         assert_eq!(config.settings.log_file, "mailnotify.log");
+        assert_eq!(config.settings.state_file, "mailnotify-state.json");
     }
 
     #[test]
@@ -294,12 +544,16 @@ password = "secret"
             let source = base.replace("{chat_line}", line);
             let config: Config =
                 toml::from_str(&source).unwrap_or_else(|err| panic!("строка {line}: {err}"));
-            assert_eq!(config.telegram.chat_id, expected, "строка: {line}");
+            assert_eq!(
+                config.telegram.as_ref().unwrap().chat_id,
+                expected,
+                "строка: {line}"
+            );
         }
         // поле полностью отсутствует
         let source = base.replace("{chat_line}", "");
         let config: Config = toml::from_str(&source).unwrap();
-        assert_eq!(config.telegram.chat_id, None);
+        assert_eq!(config.telegram.as_ref().unwrap().chat_id, None);
     }
 
     #[test]
@@ -316,6 +570,29 @@ username = "user@mail.ru"
 password = "secret"
 "#;
         assert!(toml::from_str::<Config>(source).is_err());
+    }
+
+    #[test]
+    fn chat_id_rejects_non_positive() {
+        // id личного чата положителен: 0 и отрицательные значения — ошибка
+        // валидации (иначе каждая отправка падала бы с 400 от Telegram).
+        for line in ["chat_id = 0", "chat_id = -5", "chat_id = \"-5\""] {
+            let source = format!(
+                r#"
+[telegram]
+bot_token = "42:TEST"
+{line}
+
+[[mailboxes]]
+name = "test"
+host = "imap.mail.ru"
+username = "user@mail.ru"
+password = "secret"
+"#
+            );
+            let config: Config = toml::from_str(&source).unwrap();
+            assert!(config.validate().is_err(), "строка: {line}");
+        }
     }
 
     #[test]
@@ -414,5 +691,194 @@ password = "secret"
         let sanitized = sanitize_toml_error(&err);
         assert!(!sanitized.contains("super-secret"), "секрет утёк в ошибку: {sanitized}");
         assert!(sanitized.contains("line"), "позиция должна сохраняться: {sanitized}");
+    }
+
+    /// Собрать конфиг с одним ящиком из переданного блока [[mailboxes]]-полей.
+    fn config_with_mailbox(mailbox_block: &str) -> Config {
+        let source = format!(
+            r#"
+[telegram]
+bot_token = "42:TEST"
+
+{mailbox_block}
+"#
+        );
+        toml::from_str(&source).unwrap()
+    }
+
+    #[test]
+    fn provider_presets_supply_default_host() {
+        let cases = [
+            ("mail.ru", "imap.mail.ru"),
+            ("gmail", "imap.gmail.com"),
+            ("yandex", "imap.yandex.ru"),
+            ("outlook", "outlook.office365.com"),
+        ];
+        for (provider, host) in cases {
+            let config = config_with_mailbox(&format!(
+                "[[mailboxes]]\nname = \"t\"\nprovider = \"{provider}\"\nusername = \"u@example.com\"\npassword = \"secret\"\n"
+            ));
+            config.validate().unwrap();
+            let resolved = config.mailboxes[0].resolve().unwrap();
+            assert_eq!(resolved[0].host, host, "провайдер {provider}");
+            assert_eq!(resolved[0].port, 993);
+        }
+    }
+
+    #[test]
+    fn explicit_host_overrides_provider_and_custom_needs_host() {
+        // явный host важнее пресета
+        let config = config_with_mailbox(
+            "[[mailboxes]]\nname = \"t\"\nprovider = \"gmail\"\nhost = \"imap.example.org\"\nport = 1993\nusername = \"u@example.com\"\npassword = \"secret\"\n",
+        );
+        let resolved = config.mailboxes[0].resolve().unwrap();
+        assert_eq!(resolved[0].host, "imap.example.org");
+        assert_eq!(resolved[0].port, 1993);
+
+        // custom без host — ошибка
+        let config = config_with_mailbox(
+            "[[mailboxes]]\nname = \"t\"\nprovider = \"custom\"\nusername = \"u@example.com\"\npassword = \"secret\"\n",
+        );
+        assert!(config.validate().is_err());
+        assert!(config.mailboxes[0].resolve().is_err());
+
+        // неизвестный провайдер — ошибка
+        let config = config_with_mailbox(
+            "[[mailboxes]]\nname = \"t\"\nprovider = \"fogmail\"\nusername = \"u@example.com\"\npassword = \"secret\"\n",
+        );
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn folder_accepts_string_and_array_with_dedup() {
+        // строка (обратная совместимость)
+        let config = config_with_mailbox(
+            "[[mailboxes]]\nname = \"t\"\nprovider = \"mail.ru\"\nusername = \"u@mail.ru\"\npassword = \"secret\"\nfolder = \"Social\"\n",
+        );
+        let resolved = config.mailboxes[0].resolve().unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].folder, "Social");
+
+        // массив + дубликаты + пробелы
+        let config = config_with_mailbox(
+            "[[mailboxes]]\nname = \"t\"\nprovider = \"mail.ru\"\nusername = \"u@mail.ru\"\npassword = \"secret\"\nfolder = [\"INBOX\", \" Social \", \"INBOX\", \"Newsletters\"]\n",
+        );
+        let resolved = config.mailboxes[0].resolve().unwrap();
+        let folders: Vec<&str> = resolved.iter().map(|m| m.folder.as_str()).collect();
+        assert_eq!(folders, ["INBOX", "Social", "Newsletters"]);
+
+        // пустой массив — ошибка разбора
+        let source = "[telegram]\nbot_token = \"42:TEST\"\n[[mailboxes]]\nname = \"t\"\nprovider = \"mail.ru\"\nusername = \"u@mail.ru\"\npassword = \"secret\"\nfolder = []\n";
+        assert!(toml::from_str::<Config>(source).is_err());
+    }
+
+    #[test]
+    fn filter_mode_parses_and_defaults_to_whitelist() {
+        let config = config_with_mailbox(
+            "[[mailboxes]]\nname = \"t\"\nprovider = \"mail.ru\"\nusername = \"u@mail.ru\"\npassword = \"secret\"\n[filter]\nmode = \"blacklist\"\nsenders = [\"spam@example.com\"]\n",
+        );
+        config.validate().unwrap();
+        assert_eq!(config.filter.mode, FilterMode::Blacklist);
+
+        // по умолчанию whitelist
+        let config = config_with_mailbox(
+            "[[mailboxes]]\nname = \"t\"\nprovider = \"mail.ru\"\nusername = \"u@mail.ru\"\npassword = \"secret\"\n",
+        );
+        assert_eq!(config.filter.mode, FilterMode::Whitelist);
+
+        // некорректное значение — ошибка разбора
+        let source = "[telegram]\nbot_token = \"42:TEST\"\n[[mailboxes]]\nname = \"t\"\nprovider = \"mail.ru\"\nusername = \"u@mail.ru\"\npassword = \"secret\"\n[filter]\nmode = \"graylist\"\n";
+        assert!(toml::from_str::<Config>(source).is_err());
+    }
+
+    #[test]
+    fn debug_masks_secrets() {
+        let config = config_with_mailbox(
+            "[[mailboxes]]\nname = \"t\"\nprovider = \"mail.ru\"\nusername = \"u@mail.ru\"\npassword = \"super-secret\"\n",
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("super-secret"), "пароль утёк в Debug: {debug}");
+        assert!(!debug.contains("42:TEST"), "токен утёк в Debug: {debug}");
+        assert!(debug.contains("***"));
+    }
+
+    #[test]
+    fn validate_requires_telegram_block() {
+        // без [telegram] → ошибка (standalone: бот обязателен)
+        let source = r#"
+[[mailboxes]]
+name = "test"
+provider = "mail.ru"
+username = "u@mail.ru"
+password = "secret"
+"#;
+        let config: Config = toml::from_str(source).unwrap();
+        assert!(config.validate().is_err());
+
+        // [telegram] без bot_token → ошибка разбора (поле обязательное)
+        let source = r#"
+[telegram]
+chat_id = 42
+
+[[mailboxes]]
+name = "test"
+provider = "mail.ru"
+username = "u@mail.ru"
+password = "secret"
+"#;
+        assert!(toml::from_str::<Config>(source).is_err());
+    }
+
+    #[test]
+    fn provider_parse_aliases_and_default_hosts() {
+        assert_eq!(Provider::parse("mail.ru"), Some(Provider::MailRu));
+        assert_eq!(Provider::parse("Mail.RU"), Some(Provider::MailRu)); // регистр
+        assert_eq!(Provider::parse(" mailru "), Some(Provider::MailRu)); // trim + алиас
+        assert_eq!(Provider::parse("mail"), Some(Provider::MailRu));
+        assert_eq!(Provider::parse("gmail"), Some(Provider::Gmail));
+        assert_eq!(Provider::parse("google"), Some(Provider::Gmail));
+        assert_eq!(Provider::parse("yandex"), Some(Provider::Yandex));
+        assert_eq!(Provider::parse("outlook"), Some(Provider::Outlook));
+        assert_eq!(Provider::parse("office365"), Some(Provider::Outlook));
+        assert_eq!(Provider::parse("hotmail"), Some(Provider::Outlook));
+        assert_eq!(Provider::parse("custom"), Some(Provider::Custom));
+        assert_eq!(Provider::parse(""), Some(Provider::Custom));
+        assert_eq!(Provider::parse("yahoo"), None);
+        // Дефолтные хосты пресетов.
+        assert_eq!(Provider::MailRu.default_host(), Some("imap.mail.ru"));
+        assert_eq!(Provider::Gmail.default_host(), Some("imap.gmail.com"));
+        assert_eq!(Provider::Yandex.default_host(), Some("imap.yandex.ru"));
+        assert_eq!(Provider::Outlook.default_host(), Some("outlook.office365.com"));
+        assert_eq!(Provider::Custom.default_host(), None);
+    }
+
+    #[test]
+    fn old_config_format_without_provider_and_string_folder() {
+        // Старый формат конфига (обратная совместимость #[serde(default)]):
+        // без provider, host задан явно, folder — строка, секции [filter] нет.
+        let source = r#"
+[telegram]
+bot_token = "42:TEST"
+
+[[mailboxes]]
+name = "old"
+host = "imap.old.example"
+port = 1993
+username = "user@old.example"
+password = "secret"
+folder = "Archive"
+"#;
+        let config: Config = toml::from_str(source).unwrap();
+        config.validate().unwrap();
+        let resolved = config.mailboxes[0].resolve().unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].host, "imap.old.example");
+        assert_eq!(resolved[0].port, 1993);
+        assert_eq!(resolved[0].folder, "Archive");
+        // Провайдер не задан → Custom.
+        assert_eq!(resolved[0].provider, Provider::Custom);
+        // filter — дефолтный whitelist с пустым списком.
+        assert_eq!(config.filter.mode, FilterMode::Whitelist);
+        assert!(config.filter.senders.is_empty());
     }
 }

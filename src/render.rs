@@ -11,6 +11,13 @@ pub const UNKNOWN_SENDER: &str = "(неизвестный отправитель
 /// Подстановка для письма без текстовой части.
 pub const NO_TEXT: &str = "(без текста)";
 
+/// Максимальная длина темы в логах/уведомлениях: защита от флуда огромной
+/// темой враждебного письма (пункт 5 аудита). Темы редко длиннее ~200
+/// символов, 500 — с большим запасом.
+pub const MAX_SUBJECT_LEN: usize = 500;
+/// Максимальная длина отображаемого имени отправителя (пункт 5 аудита).
+pub const MAX_FROM_LEN: usize = 300;
+
 /// Ширина переноса строк при конвертации HTML в текст.
 const HTML_WIDTH: usize = 100;
 
@@ -59,11 +66,14 @@ pub fn extract(raw: &[u8], preview_chars: usize) -> MailPreview {
     };
 
     let from_raw = msg.headers.get_first_value("From").unwrap_or_default();
-    let from_display = format_sender(&from_raw);
+    // Санитизируем отображаемого отправителя и тему: вырезаем C0/C1 control-
+    // символы (ANSI-инъекции) и режем по длине (флуд лога/Telegram) — пункт 5
+    // аудита. from_raw (для фильтра) не трогаем: там точность матчинга.
+    let from_display = sanitize_field(&format_sender(&from_raw), MAX_FROM_LEN);
     let subject = msg
         .headers
         .get_first_value("Subject")
-        .map(|subject| subject.trim().to_string())
+        .map(|subject| sanitize_field(subject.trim(), MAX_SUBJECT_LEN))
         .filter(|subject| !subject.is_empty())
         .unwrap_or_else(|| NO_SUBJECT.to_string());
 
@@ -177,10 +187,20 @@ fn html_to_text(html: &str) -> Result<String> {
 }
 
 /// Схлопнуть все последовательности пробелов в одиночные и убрать краевые пробелы.
+///
+/// Заодно вырезает C0/C1 control-символы (кроме \t\n\r) и «невидимые» Cf-символы
+/// (ZWSP, LRM/RLM, bidi override, BOM): тело враждебного письма не должно
+/// инъецировать ANSI-последовательности или невидимые символы, подменяющие
+/// текст, в лог/Telegram (пункт 5 аудита + security-аудит).
 fn normalize_whitespace(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut space_pending = false;
     for ch in text.chars() {
+        if is_invisible_ch(ch)
+            || (is_control_ch(ch) && ch != '\t' && ch != '\n' && ch != '\r')
+        {
+            continue;
+        }
         if ch.is_whitespace() {
             space_pending = true;
         } else {
@@ -192,6 +212,52 @@ fn normalize_whitespace(text: &str) -> String {
         }
     }
     result
+}
+
+/// Санитизировать поля одной строки (тема, отправитель): вырезать C0/C1
+/// control-символы (кроме \t\n\r) и «невидимые» Cf-символы (ZWSP,
+/// LRM/RLM, bidi override, BOM) и обрезать по длине (пункт 5 аудита + security-аудит).
+fn sanitize_field(text: &str, max_chars: usize) -> String {
+    truncate_preview(&strip_control_chars(text), max_chars)
+}
+
+/// Вырезать C0/C1 control-символы и «невидимые» Cf-символы (ZWSP,
+/// LRM/RLM, bidi override, BOM), кроме \t\n\r (безвредные пробелы).
+fn strip_control_chars(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if is_invisible_ch(ch)
+            || (is_control_ch(ch) && ch != '\t' && ch != '\n' && ch != '\r')
+        {
+            continue;
+        }
+        result.push(ch);
+    }
+    result
+}
+
+/// Является ли символ C0/C1 control-символом (пункт 5 аудита). \t (0x09),
+/// \n (0x0A), \r (0x0D) формально входят в C0, но безвредны.
+fn is_control_ch(ch: char) -> bool {
+    ch <= '\u{1F}' || ('\u{80}'..='\u{9F}').contains(&ch)
+}
+
+/// Является ли символ «невидимым» форматным символом категории Cf, позволяющим
+/// визуально подменить текст: U+200B (ZWSP), U+200E/U+200F (LRM/RLM),
+/// U+202A–U+202E (bidi-переопределения — главный вектор подмены видимости),
+/// U+2060–U+2064 (word joiner/невидимые разделители), U+FEFF (BOM). Вырезаем
+/// (security-аудит). U+200C (ZWNJ) и U+200D (ZWJ) НЕ вырезаем — это легитимные
+/// символы (персидский/урду/индийские письмена, составные эмодзи), вектор
+/// подмены в них минимален.
+fn is_invisible_ch(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Обрезать текст до max_chars символов; если обрезали — дописать «…».
@@ -345,5 +411,111 @@ mod tests {
         let raw = b"From: a@example.com\r\nContent-Type: multipart/mixed\r\n\r\nbroken data\r\n";
         let preview = extract(raw, 300);
         assert!(!preview.structure_complete);
+    }
+
+    #[test]
+    fn sanitize_field_strips_controls_keeps_unicode() {
+        // C0 (кроме \t\n\r) и C1 — вырезаются (пункт 5 аудита).
+        assert_eq!(sanitize_field("a\u{0000}b\u{0008}c", 100), "abc");
+        assert_eq!(sanitize_field("a\u{001F}b\u{0080}\u{009F}c", 100), "abc");
+        // \t\n\r — безвредны, сохраняются.
+        assert_eq!(sanitize_field("a\tb\nc\rd", 100), "a\tb\nc\rd");
+        // Кириллица/CJK/emoji не режутся.
+        assert_eq!(sanitize_field("Письмо 你好 🚀", 100), "Письмо 你好 🚀");
+        // Контролы не считаются в длине: 500 букв + контрол → без обрезки.
+        let long_with_controls = format!("{}\u{0001}", "x".repeat(500));
+        assert_eq!(
+            sanitize_field(&long_with_controls, MAX_SUBJECT_LEN).chars().count(),
+            MAX_SUBJECT_LEN
+        );
+    }
+
+    #[test]
+    fn sanitize_field_strips_invisible_cf_chars() {
+        // Вырезаются (security-аудит): ZWSP, LRM/RLM, bidi-переопределения,
+        // word joiner/невидимые разделители, BOM.
+        assert_eq!(sanitize_field("a\u{200B}b", 100), "ab"); // ZWSP
+        assert_eq!(sanitize_field("a\u{200E}b", 100), "ab"); // LRM
+        assert_eq!(sanitize_field("a\u{200F}b", 100), "ab"); // RLM
+        assert_eq!(sanitize_field("a\u{202A}b", 100), "ab"); // LRE
+        assert_eq!(sanitize_field("a\u{202B}b", 100), "ab"); // RLE
+        assert_eq!(sanitize_field("a\u{202C}b", 100), "ab"); // PDF
+        assert_eq!(sanitize_field("a\u{202D}b", 100), "ab"); // LRO
+        assert_eq!(sanitize_field("a\u{202E}b", 100), "ab"); // RLO
+        assert_eq!(sanitize_field("a\u{2060}b", 100), "ab"); // word joiner
+        assert_eq!(sanitize_field("a\u{2061}b", 100), "ab"); // function application
+        assert_eq!(sanitize_field("a\u{2062}b", 100), "ab"); // invisible times
+        assert_eq!(sanitize_field("a\u{2063}b", 100), "ab"); // invisible separator
+        assert_eq!(sanitize_field("a\u{2064}b", 100), "ab"); // invisible plus
+        assert_eq!(sanitize_field("a\u{FEFF}b", 100), "ab"); // BOM
+        // Легитимные языки/эмодзи не затрагиваются.
+        assert_eq!(sanitize_field("Письмо 你好 🚀", 100), "Письмо 你好 🚀");
+    }
+
+    #[test]
+    fn sanitize_field_preserves_zwnj_zwj() {
+        // НЕ вырезаются (легитимны): ZWNJ (200C — персидский/урду/индийские
+        // письмена) и ZWJ (200D — составные эмодзи); вектор подмены минимален.
+        assert_eq!(sanitize_field("a\u{200C}b", 100), "a\u{200C}b"); // ZWNJ сохранён
+        assert_eq!(sanitize_field("a\u{200D}b", 100), "a\u{200D}b"); // ZWJ сохранён
+        // Составное эмодзи (семья) не ломается: ZWJ между эмодзи сохранён.
+        assert_eq!(
+            sanitize_field("👨\u{200D}👩\u{200D}👧", 100),
+            "👨\u{200D}👩\u{200D}👧"
+        );
+    }
+
+    #[test]
+    fn normalize_whitespace_strips_invisible_cf_chars() {
+        // Cf-символы в теле письма (превью) — вырезаются (security-аудит):
+        // ZWSP, LRM/RLM, bidi-переопределения, word joiner/разделители, BOM.
+        assert_eq!(normalize_whitespace("a\u{200B}b"), "ab"); // ZWSP
+        assert_eq!(normalize_whitespace("a\u{200E}b"), "ab"); // LRM
+        assert_eq!(normalize_whitespace("a\u{200F}b"), "ab"); // RLM
+        assert_eq!(normalize_whitespace("a\u{202A}b"), "ab"); // LRE
+        assert_eq!(normalize_whitespace("a\u{202E}b"), "ab"); // RLO
+        assert_eq!(normalize_whitespace("a\u{2060}b"), "ab"); // word joiner
+        assert_eq!(normalize_whitespace("a\u{2064}b"), "ab"); // invisible plus
+        assert_eq!(normalize_whitespace("a\u{FEFF}b"), "ab"); // BOM
+        // НЕ вырезаются (легитимны): ZWNJ (200C) и ZWJ (200D).
+        assert_eq!(normalize_whitespace("a\u{200C}b"), "a\u{200C}b");
+        assert_eq!(normalize_whitespace("a\u{200D}b"), "a\u{200D}b");
+        // Составное эмодзи (семья) не ломается.
+        assert_eq!(
+            normalize_whitespace("👨\u{200D}👩\u{200D}👧"),
+            "👨\u{200D}👩\u{200D}👧"
+        );
+        // Схлопывание пробелов по-прежнему работает.
+        assert_eq!(normalize_whitespace("a  \t b"), "a b");
+    }
+
+    #[test]
+    fn sanitize_field_truncates_by_chars_not_bytes() {
+        // Тема: > 500 символов → 500 + многоточие.
+        let long = "с".repeat(600);
+        let result = sanitize_field(&long, MAX_SUBJECT_LEN);
+        assert_eq!(result.chars().count(), MAX_SUBJECT_LEN + 1);
+        assert!(result.ends_with('…'));
+        assert_eq!(
+            result.chars().take(MAX_SUBJECT_LEN).collect::<String>(),
+            long.chars().take(MAX_SUBJECT_LEN).collect::<String>()
+        );
+        // Ровно на границе — без изменений (без многоточия).
+        let exact = "с".repeat(MAX_SUBJECT_LEN);
+        assert_eq!(sanitize_field(&exact, MAX_SUBJECT_LEN), exact);
+        // Отправитель: 300 символов; CJK (многобайтовые) — обрезка по chars,
+        // граница UTF-8 не рвётся (String валиден by construction).
+        let cjk: String = "字".repeat(400);
+        let result = sanitize_field(&cjk, MAX_FROM_LEN);
+        assert_eq!(result.chars().count(), MAX_FROM_LEN + 1);
+        assert!(result.chars().all(|c| c == '字' || c == '…'));
+        // Emoji (4 байта на символ) — так же.
+        let emoji: String = "🚀".repeat(350);
+        let result = sanitize_field(&emoji, MAX_FROM_LEN);
+        assert_eq!(result.chars().count(), MAX_FROM_LEN + 1);
+        assert!(result.ends_with('…'));
+        // Короткий текст — без изменений; max_chars=0 → одно многоточие.
+        assert_eq!(sanitize_field("short", MAX_FROM_LEN), "short");
+        assert_eq!(sanitize_field("abc", 0), "…");
     }
 }
