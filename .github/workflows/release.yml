@@ -1,0 +1,128 @@
+# Релизы mailnotify для Linux (x86_64):
+# - push тега v* — cargo test + сборка .deb (cargo-deb) и tar.gz,
+#   публикация GitHub Release через gh CLI (токен — github.token, секретов нет);
+# - push в main — быстрая проверка (тесты + сборка).
+# Только стандартные шаги GitHub + gh CLI (на раннере установлен); сторонние
+# marketplace-экшены не используются. PR из форков триггером не является.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - "main"
+
+permissions:
+  contents: read
+
+jobs:
+  # Быстрая проверка после мержа в main.
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Тесты (Linux)
+        run: cargo test --locked
+      - name: Сборка
+        run: cargo build --release --locked
+
+  # Релиз по тегу v*: deb + tar.gz + публикация GitHub Release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # Ранний fail: тег v0.2.0 при версии Cargo.toml 0.1.0 дал бы .deb с
+      # неверной версией и рассинхрон релиза (reviewer D).
+      - name: Сверка тега с версией в Cargo.toml
+        run: |
+          cargo_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error file=Cargo.toml::тег $GITHUB_REF_NAME не совпадает с версией Cargo.toml ($cargo_version) — поправьте Cargo.toml или пересоздайте тег"
+            exit 1
+          fi
+
+      - name: Тесты (Linux)
+        run: cargo test --locked
+
+      - name: Сборка
+        run: cargo build --release --locked
+
+      # Пин версии — воспроизводимость сборок deb (актуально на момент 0.2.0).
+      - name: Установка cargo-deb
+        run: cargo install cargo-deb --locked --version 3.8.0
+
+      # .deb: метаданные — [package.metadata.deb] в Cargo.toml
+      # (target/debian/mailnotify_<версия>_amd64.deb).
+      - name: Сборка .deb
+        run: cargo deb --no-build
+
+      # tar.gz (переносимый вариант), структура архива — как в README
+      # («Установка на Linux»):
+      #   mailnotify/bin/mailnotify                        — бинарь
+      #   mailnotify/share/doc/mailnotify/README.md        — документация
+      #   mailnotify/share/doc/mailnotify/LICENSE          — лицензия
+      #   mailnotify/lib/systemd/user/mailnotify.service   — systemd user-unit
+      - name: Сборка tar.gz
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          staging="mailnotify"
+          rm -rf "$staging" "mailnotify_${version}_linux-x86_64.tar.gz"
+          mkdir -p "$staging/bin" "$staging/share/doc/mailnotify" "$staging/lib/systemd/user"
+          cp target/release/mailnotify "$staging/bin/mailnotify"
+          cp README.md LICENSE "$staging/share/doc/mailnotify/"
+          cp packaging/linux/mailnotify.service "$staging/lib/systemd/user/mailnotify.service"
+          tar -czf "mailnotify_${version}_linux-x86_64.tar.gz" "$staging"
+          rm -rf "$staging"
+
+      - name: Черновик notes релиза
+        run: |
+          cat > release-notes.md <<'EOF'
+          mailnotify — коннектор «любая почта → Telegram-бот». Пакеты для Linux (x86_64).
+
+          **RU**
+          - `.deb` (Ubuntu 22.04+/Debian 12+): `sudo apt install ./mailnotify_<версия>_amd64.deb`.
+            Runtime-зависимость — системный OpenSSL (`libssl3`).
+          - `tar.gz` — переносимый вариант: бинарь, документация, systemd user-unit.
+          - Сначала один раз запустите `mailnotify onboard` в терминале, затем автозапуск:
+            `systemctl --user enable --now mailnotify` (для работы без сессии —
+            `sudo loginctl enable-linger` для вашего пользователя).
+          - Конфиг/state/лог — XDG-каталоги: `~/.config/mailnotify/`,
+            `~/.local/state/mailnotify/`. Подробности — README.md в составе пакетов.
+
+          **EN**
+          - `.deb` (Ubuntu 22.04+/Debian 12+) and a portable `tar.gz`
+            (binary + docs + systemd user-unit); system OpenSSL (`libssl3`) required.
+          - Run `mailnotify onboard` once in a terminal, then enable autostart:
+            `systemctl --user enable --now mailnotify` (add `loginctl enable-linger`
+            to run without an active session).
+          - XDG paths for config/state/log; see README.md in the assets.
+          EOF
+
+      # Идемпотентно: повторный прогон workflow на том же теге не падает
+      # (существующий релиз — просто докладываем assets с --clobber).
+      - name: Публикация GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          assets=(
+            target/debian/mailnotify_"${version}"_*.deb
+            mailnotify_"${version}"_linux-x86_64.tar.gz
+          )
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file release-notes.md
+          fi

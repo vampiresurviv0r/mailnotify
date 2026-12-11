@@ -132,6 +132,12 @@ impl StateStore {
         if let Some(bytes) = snapshot {
             let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
             let tmp = tmp_path_for(&self.path, seq);
+            // Каталог state-файла может ещё не существовать (дефолт на unix —
+            // XDG-каталог состояния): создаём best effort; если не выйдет,
+            // запись просто не состоится (state и так best effort).
+            if let Some(parent) = tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
+            }
             if std::fs::write(&tmp, &bytes).is_ok() {
                 // Права «только владелец» до rename (rename сохраняет inode):
                 // state-файл содержит PII (email владельца в ключах). Best effort.
@@ -160,16 +166,12 @@ fn tmp_path_for(path: &Path, seq: usize) -> PathBuf {
     ))
 }
 
-/// Разрешить путь к файлу состояния: относительный путь — от каталога запуска.
+/// Разрешить путь к файлу состояния: абсолютный — как есть; относительный на
+/// unix — от per-user XDG-каталога состояния ($XDG_STATE_HOME/mailnotify,
+/// фолбэк $HOME/.local/state/mailnotify), на Windows — от каталога запуска
+/// (вся логика в crate::resolve_data_path).
 pub fn resolve_path(state_file: &str) -> PathBuf {
-    let path = Path::new(state_file);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|dir| dir.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    }
+    crate::resolve_data_path(Path::new(state_file))
 }
 
 #[cfg(test)]

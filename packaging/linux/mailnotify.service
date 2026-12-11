@@ -1,0 +1,41 @@
+# systemd user-unit демона mailnotify («любая почта → Telegram-бот»).
+#
+# Пакет .deb ставит этот файл в /usr/lib/systemd/user/mailnotify.service;
+# для tar.gz/сборки из исходников скопируйте его в
+# ~/.config/systemd/user/mailnotify.service (без рута) или в
+# /usr/lib/systemd/user/ (с рута).
+#
+# Порядок первого запуска:
+#   1) mailnotify onboard — ОДИН РАЗ в терминале (мастер интерактивный;
+#      под systemd без TTY он вернёт понятную ошибку «нет TTY»);
+#   2) systemctl --user daemon-reload
+#   3) systemctl --user enable --now mailnotify
+#
+# Чтобы демон работал без активного входа в систему:
+#   sudo loginctl enable-linger $USER
+# Логи: journalctl --user -u mailnotify -f
+#
+# Конфиг по умолчанию на Linux: $XDG_CONFIG_HOME/mailnotify/config.toml
+# (фолбэк ~/.config/mailnotify/config.toml); state/лог —
+# $XDG_STATE_HOME/mailnotify/ (фолбэк ~/.local/state/mailnotify/).
+
+[Unit]
+Description=mailnotify — демон «любая почта → Telegram-бот»
+Documentation=https://github.com/vampiresurviv0r/mailnotify
+# Защита от crash-loop (например, enable до первого онбординга или битый
+# конфиг): серия из 5 неудачных стартов за 60 секунд — юнит переходит в
+# failed и больше не перезапускается. StartLimitIntervalSec/StartLimitBurst —
+# параметры секции [Unit] (systemd.unit(5); в старых версиях systemd — [Service]).
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Если бинарь установлен не в /usr/bin (например в ~/.local/bin) — поправьте
+# ExecStart под свой путь установки.
+ExecStart=/usr/bin/mailnotify
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

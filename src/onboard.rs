@@ -9,7 +9,7 @@
 //! Каждый шаг объясняется на выбранном языке (RU/EN); переход — по Enter.
 
 use std::{
-    io::stdout,
+    io::{stdout, IsTerminal},
     path::Path,
     time::Duration,
 };
@@ -364,6 +364,16 @@ fn t(ru: bool, ru_text: &str, en_text: &str) -> String {
 /// Возвращает Ok(()) если пользователь завершил мастер и конфиг записан;
 /// Err — если мастер отменён или запись не удалась.
 pub fn run(config_path: &Path) -> Result<()> {
+    // Мастер интерактивный (TUI): нужен терминал. Под systemd/nohup/ssh без
+    // TTY enable_raw_mode упал бы с непонятной ошибкой, а юнит с
+    // Restart=on-failure ушёл бы в crash-loop — проверяем заранее и даём
+    // понятную ошибку (item 1 ревью 0.2.0).
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!(
+            "нет TTY (терминала): мастер настройки интерактивный — запустите \
+             `mailnotify onboard` в терминале"
+        );
+    }
     enable_raw_mode()?;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -708,6 +718,16 @@ impl Wizard {
 
 /// Записать сгенерированный конфиг демона (standalone: свой бот) в `config_path`.
 fn write_config(config_path: &Path, answers: &Answers) -> Result<()> {
+    // На XDG-дефолте (~/.config/mailnotify/config.toml) каталог конфига может
+    // ещё не существовать — создаём до бэкапа и до записи (item 2 ревью 0.2.0).
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            anyhow::anyhow!(
+                "не удалось создать каталог конфига {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
     let mut toml = String::new();
     toml.push_str("# Конфигурация mailnotify, создана онбордингом.\n");
     toml.push_str("# Файл содержит секреты (токен бота, пароль приложения) — не коммитьте\n");

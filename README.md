@@ -126,6 +126,69 @@ state-файл и логи при установке и удалении НЕ т
 > показать «Система защитила ваш ПК… Неизвестный издатель» — нажмите
 > «Подробнее» → «Выполнить в любом случае».
 
+#### Установка на Linux (.deb / tar.gz)
+
+Готовые пакеты — в GitHub Releases:
+https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64).
+
+> **Минимальная система:** Ubuntu 22.04+ / Debian 12+ (glibc ≥ 2.35), x86_64.
+> Пакеты собираются на раннере Ubuntu 24.04 (glibc 2.39): на более старых
+> дистрибутивах бинарь может не запуститься (`GLIBC_2.xx not found`) — для них
+> собирайте из исходников. Демону нужен системный OpenSSL (`libssl3`; на
+> Ubuntu 24.04 пакет называется `libssl3t64`) — `.deb` ставит его как
+> зависимость, для `tar.gz` поставьте сами: `sudo apt install libssl3`.
+
+**.deb** (рекомендуется):
+
+```
+sudo apt install ./mailnotify_0.2.0_amd64.deb
+```
+
+Пакет ставит `/usr/bin/mailnotify`, systemd user-unit
+(`/usr/lib/systemd/user/mailnotify.service`) и документацию
+(`/usr/share/doc/mailnotify/`). После установки/обновления перечитайте индекс
+юнитов: `systemctl --user daemon-reload`.
+
+**tar.gz** (переносимый вариант). Структура архива: `bin/mailnotify`,
+`share/doc/mailnotify/README.md`, `share/doc/mailnotify/LICENSE`,
+`lib/systemd/user/mailnotify.service`:
+
+```
+tar -xzf mailnotify_0.2.0_linux-x86_64.tar.gz
+# бинарь — в каталог из PATH (например ~/.local/bin):
+install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
+# (или системно: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
+# если ~/.local/bin не в PATH — добавьте (и перезайдите в сессию):
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+# systemd user-unit (без рута — в домашний каталог):
+mkdir -p ~/.config/systemd/user
+install -m644 mailnotify/lib/systemd/user/mailnotify.service ~/.config/systemd/user/
+# (или системно: sudo install -Dm644 mailnotify/lib/systemd/user/mailnotify.service /usr/lib/systemd/user/)
+# ВНИМАНИЕ: юнит из архива рассчитан на /usr/bin/mailnotify — если бинарь
+# поставлен в другое место (например ~/.local/bin), откройте юнит и поправьте
+# ExecStart под свой путь установки.
+systemctl --user daemon-reload
+```
+
+> **Без systemd.** На дистрибутивах без systemd (Devuan, Alpine, WSL без
+> подсистемы systemd) `.deb` ставится, но user-unit — мёртвый груз:
+> запускайте демон вручную или настраивайте автозапуск средствами вашего init.
+
+После установки один раз запустите мастер настройки в терминале
+(`mailnotify onboard` — см. «Мастер настройки»), затем настройте автозапуск
+(см. «Автозапуск»).
+
+**Где конфиг/state/лог на Linux** (XDG-стандарт):
+
+- конфиг — `$XDG_CONFIG_HOME/mailnotify/config.toml` (фолбэк
+  `~/.config/mailnotify/config.toml`);
+- state-файл и лог — `$XDG_STATE_HOME/mailnotify/` (фолбэк
+  `~/.local/state/mailnotify/`): `mailnotify-state.json` и `mailnotify.log`.
+
+Относительные `log_file`/`state_file` в конфиге на Linux резолвятся от
+XDG-каталога состояния (не от каталога запуска). Путь к конфигу можно
+переопределить: `mailnotify -c <путь>`.
+
 #### Сборка из исходников
 
 Проект на Rust (edition 2021). Соберите релиз:
@@ -178,8 +241,10 @@ cp config.example.toml config.toml
 
 Минимальный набор: `[telegram]` с `bot_token` (и опционально `chat_id`),
 блок `[[mailboxes]]`, `[filter]`, `[settings]`. На Linux: `chmod 600 config.toml`.
-Запуск: `mailnotify [-c путь_к_config.toml]` (по умолчанию берётся `config.toml`
-рядом с исполняемым файлом).
+Запуск: `mailnotify [-c путь_к_config.toml]`. Путь по умолчанию: на Windows —
+`config.toml` рядом с исполняемым файлом; на Linux/Unix —
+`$XDG_CONFIG_HOME/mailnotify/config.toml` (фолбэк
+`~/.config/mailnotify/config.toml`).
 
 #### Автозапуск
 
@@ -200,27 +265,13 @@ cp config.example.toml config.toml
 install-autostart.ps1 — ручной вариант (например, для установки из
 исходников или с произвольным путём к `config.toml`).
 
-**Linux** — systemd user-unit. Положите файл
-`~/.config/systemd/user/mailnotify.service`:
+**Linux** — systemd user-unit. Пакет `.deb` ставит его в
+`/usr/lib/systemd/user/mailnotify.service`; для tar.gz/сборки из исходников
+скопируйте юнит `packaging/linux/mailnotify.service` в
+`~/.config/systemd/user/mailnotify.service` (см. «Установка на Linux»).
 
-```ini
-[Unit]
-Description=mailnotify — демон IMAP → Telegram
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=%h/mailnotify
-ExecStart=%h/mailnotify/target/release/mailnotify -c %h/mailnotify/config.toml
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=default.target
-```
-
-Далее:
+Мастер настройки (`mailnotify onboard`) интерактивный — сначала один раз
+запустите его в терминале, затем включите автозапуск:
 
 ```
 systemctl --user daemon-reload
@@ -229,7 +280,8 @@ journalctl --user -u mailnotify -f     # смотреть логи
 ```
 
 Чтобы демон работал и без активного входа в систему, включите linger:
-`sudo loginctl enable-linger $USER`.
+`sudo loginctl enable-linger $USER` — без него после выхода из сессии демон
+остановится.
 
 ### Whitelist/blacklist, папки и пресеты
 
@@ -271,10 +323,23 @@ journalctl --user -u mailnotify -f     # смотреть логи
   (3) совпадает ли адрес отправителя с правилами фильтра; (4) лог
   `mailnotify.log`.
 - **Где логи и как читать.** Демон пишет в stdout и в файл `log_file`
-  (по умолчанию `mailnotify.log`, относительный путь — от каталога запуска).
-  На Windows под Task Scheduler рабочий каталог задаёт скрипт
-  `install-autostart.ps1`. Лог содержит PII (см. «Ограничения») и не
-  ротируется.
+  (по умолчанию `mailnotify.log`): на Windows относительный путь — от
+  каталога запуска (под Task Scheduler рабочий каталог задаёт скрипт
+  `install-autostart.ps1`); на Linux — от XDG-каталога состояния
+  (`~/.local/state/mailnotify/mailnotify.log`). Под systemd смотрите также
+  журнал юнита: `journalctl --user -u mailnotify -f`. Лог содержит PII
+  (см. «Ограничения») и не ротируется.
+- **Linux: демон не запускается под systemd.** Проверьте: (1) запускался ли
+  `mailnotify onboard` в терминале — мастер интерактивный, под systemd он
+  вернёт ошибку «нет TTY» (конфиг должен быть создан заранее);
+  (2) `sudo loginctl enable-linger $USER` — нужен для работы без сессии;
+  (3) журнал — `journalctl --user -u mailnotify`; (4) в ошибке про лок-файл
+  указан путь: на Linux это `$XDG_RUNTIME_DIR/mailnotify-daemon.lock`
+  (фолбэк `~/.cache/mailnotify/`) — удалите файл, если процесс мёртв.
+- **Апгрейд с 0.1.0.** Не запускайте старую и новую версии одновременно на
+  одной машине: лок-файл новой версии двухстрочный (PID + путь к конфигу),
+  старый демон его не распарсит и может счесть лок устаревшим. Обновляйтесь
+  с остановленным демоном.
 - **Firewall/прокси.** Демону нужен исходящий доступ к IMAP-серверу (порт
   993) и к Telegram Bot API (HTTPS, порт 443). Прокси для IMAP не
   поддерживается — при блокировке откройте прямой доступ.
@@ -330,6 +395,9 @@ journalctl --user -u mailnotify -f     # смотреть логи
 - **Огромные письма.** Фетч письма ограничен: превью берётся частичным
   фетчем; полный фетч — только если письмо укладывается в бюджет
   (иначе превью помечается как обрезанное). Защита от DoS.
+- **Сборки для Linux.** Пакеты — только x86_64, собраны на Ubuntu 24.04
+  (glibc 2.39): на старых дистрибутивах (glibc < 2.35 — Ubuntu 20.04,
+  Debian 11) могут не запуститься; для них — сборка из исходников.
 
 ### Структура проекта
 
@@ -346,6 +414,7 @@ src/
   onboard.rs     — TUI-мастер настройки (ratatui + crossterm)
 config.example.toml — пример конфига демона
 install-autostart.ps1 — регистрация автозапуска в Windows
+packaging/linux/mailnotify.service — systemd user-unit для Linux
 ```
 
 ### Тесты
@@ -480,6 +549,70 @@ state file and logs are NOT touched during install/uninstall.
 > "Windows protected your PC… Unknown publisher" — click "More info" →
 > "Run anyway".
 
+#### Install on Linux (.deb / tar.gz)
+
+Ready-made packages are in GitHub Releases:
+https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64).
+
+> **Minimum system:** Ubuntu 22.04+ / Debian 12+ (glibc ≥ 2.35), x86_64.
+> The packages are built on an Ubuntu 24.04 runner (glibc 2.39): on older
+> distributions the binary may fail to start (`GLIBC_2.xx not found`) — build
+> from source for those. The daemon needs the system OpenSSL (`libssl3`; on
+> Ubuntu 24.04 the package is called `libssl3t64`) — the `.deb` pulls it in
+> as a dependency; for `tar.gz` install it yourself:
+> `sudo apt install libssl3`.
+
+**.deb** (recommended):
+
+```
+sudo apt install ./mailnotify_0.2.0_amd64.deb
+```
+
+The package installs `/usr/bin/mailnotify`, the systemd user-unit
+(`/usr/lib/systemd/user/mailnotify.service`) and documentation
+(`/usr/share/doc/mailnotify/`). After install/upgrade, reload the unit index:
+`systemctl --user daemon-reload`.
+
+**tar.gz** (portable). Archive layout: `bin/mailnotify`,
+`share/doc/mailnotify/README.md`, `share/doc/mailnotify/LICENSE`,
+`lib/systemd/user/mailnotify.service`:
+
+```
+tar -xzf mailnotify_0.2.0_linux-x86_64.tar.gz
+# binary — into a directory in PATH (e.g. ~/.local/bin):
+install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
+# (or system-wide: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
+# if ~/.local/bin is not in PATH — add it (and re-login):
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+# systemd user-unit (without root — into the home directory):
+mkdir -p ~/.config/systemd/user
+install -m644 mailnotify/lib/systemd/user/mailnotify.service ~/.config/systemd/user/
+# (or system-wide: sudo install -Dm644 mailnotify/lib/systemd/user/mailnotify.service /usr/lib/systemd/user/)
+# NOTE: the unit from the archive expects /usr/bin/mailnotify — if the binary
+# was installed elsewhere (e.g. ~/.local/bin), open the unit and fix ExecStart
+# to your installation path.
+systemctl --user daemon-reload
+```
+
+> **Without systemd.** On distributions without systemd (Devuan, Alpine, WSL
+> without the systemd subsystem) the `.deb` installs fine, but the user-unit
+> is dead weight — run the daemon manually or set up autostart with your
+> init system.
+
+After installing, run the setup wizard once in a terminal (`mailnotify
+onboard` — see "Setup wizard"), then set up autostart (see "Autostart").
+
+**Where config/state/log live on Linux** (XDG standard):
+
+- config — `$XDG_CONFIG_HOME/mailnotify/config.toml` (fallback
+  `~/.config/mailnotify/config.toml`);
+- state file and log — `$XDG_STATE_HOME/mailnotify/` (fallback
+  `~/.local/state/mailnotify/`): `mailnotify-state.json` and `mailnotify.log`.
+
+Relative `log_file`/`state_file` in the config resolve on Linux from the XDG
+state directory (not from the launch directory). The config path can be
+overridden: `mailnotify -c <path>`.
+
 #### Build from source
 
 The project is Rust (edition 2021). Build a release:
@@ -532,8 +665,10 @@ cp config.example.toml config.toml
 
 Minimal set: `[telegram]` with `bot_token` (and optionally `chat_id`),
 a `[[mailboxes]]` block, `[filter]`, `[settings]`. On Linux:
-`chmod 600 config.toml`. Run: `mailnotify [-c path/to/config.toml]`
-(by default `config.toml` next to the executable is used).
+`chmod 600 config.toml`. Run: `mailnotify [-c path/to/config.toml]`.
+Default path: on Windows — `config.toml` next to the executable; on
+Linux/Unix — `$XDG_CONFIG_HOME/mailnotify/config.toml` (fallback
+`~/.config/mailnotify/config.toml`).
 
 #### Autostart
 
@@ -553,27 +688,13 @@ removes it on uninstall if the installer added the task. The
 install-autostart.ps1 script remains the manual option (e.g. for source
 builds or a custom `config.toml` path).
 
-**Linux** — systemd user-unit. Put the file
-`~/.config/systemd/user/mailnotify.service`:
+**Linux** — systemd user-unit. The `.deb` package installs it to
+`/usr/lib/systemd/user/mailnotify.service`; for tar.gz/source builds, copy
+the `packaging/linux/mailnotify.service` unit to
+`~/.config/systemd/user/mailnotify.service` (see "Install on Linux").
 
-```ini
-[Unit]
-Description=mailnotify — IMAP → Telegram daemon
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=%h/mailnotify
-ExecStart=%h/mailnotify/target/release/mailnotify -c %h/mailnotify/config.toml
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=default.target
-```
-
-Then:
+The setup wizard (`mailnotify onboard`) is interactive — run it once in a
+terminal first, then enable autostart:
 
 ```
 systemctl --user daemon-reload
@@ -582,7 +703,8 @@ journalctl --user -u mailnotify -f     # watch the logs
 ```
 
 To keep the daemon running without an active login session, enable linger:
-`sudo loginctl enable-linger $USER`.
+`sudo loginctl enable-linger $USER` — without it, the daemon stops when you
+log out.
 
 ### Whitelist/blacklist, folders and presets
 
@@ -623,10 +745,25 @@ To keep the daemon running without an active login session, enable linger:
   code 2); (3) whether the sender address matches the filter rules;
   (4) the `mailnotify.log` log.
 - **Where are the logs and how to read them.** The daemon writes to stdout
-  and to the `log_file` (default `mailnotify.log`, relative to the launch
-  directory). On Windows under Task Scheduler the working directory is set
-  by the `install-autostart.ps1` script. The log contains PII (see
+  and to the `log_file` (default `mailnotify.log`): on Windows a relative
+  path resolves from the launch directory (under Task Scheduler the working
+  directory is set by the `install-autostart.ps1` script); on Linux — from
+  the XDG state directory (`~/.local/state/mailnotify/mailnotify.log`).
+  Under systemd also watch the unit journal:
+  `journalctl --user -u mailnotify -f`. The log contains PII (see
   "Limitations") and is not rotated.
+- **Linux: the daemon does not start under systemd.** Check: (1) whether
+  `mailnotify onboard` was ever run in a terminal — the wizard is
+  interactive and under systemd returns a "no TTY" error (the config must be
+  created beforehand); (2) `sudo loginctl enable-linger $USER` — needed to
+  run without a login session; (3) the journal —
+  `journalctl --user -u mailnotify`; (4) a lock-file error mentions the
+  path: on Linux it is `$XDG_RUNTIME_DIR/mailnotify-daemon.lock` (fallback
+  `~/.cache/mailnotify/`) — remove the file if the process is dead.
+- **Upgrading from 0.1.0.** Do not run the old and new versions at the same
+  time on one machine: the new version's lock file is two lines (PID + config
+  path), and the old daemon cannot parse it and may treat the lock as stale.
+  Upgrade with the daemon stopped.
 - **Firewall/proxy.** The daemon needs outbound access to the IMAP server
   (port 993) and to the Telegram Bot API (HTTPS, port 443). Proxies are not
   supported for IMAP — if it is blocked, allow direct access.
@@ -683,6 +820,9 @@ To keep the daemon running without an active login session, enable linger:
 - **Huge mail.** Message fetching is limited: the preview uses a partial
   fetch; a full fetch happens only if the message fits the budget (otherwise
   the preview is marked as truncated). DoS protection.
+- **Linux builds.** Packages are x86_64-only, built on Ubuntu 24.04
+  (glibc 2.39): on older distributions (glibc < 2.35 — Ubuntu 20.04,
+  Debian 11) they may not start; build from source for those.
 
 ### Project structure
 
@@ -699,6 +839,7 @@ src/
   onboard.rs     — TUI setup wizard (ratatui + crossterm)
 config.example.toml — daemon config example
 install-autostart.ps1 — Windows autostart registration
+packaging/linux/mailnotify.service — systemd user-unit for Linux
 ```
 
 ### Tests

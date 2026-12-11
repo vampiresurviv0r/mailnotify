@@ -73,14 +73,19 @@ async fn main() -> Result<()> {
 
     let config = config::Config::load(&config_path)?;
 
-    logging::init(Some(Path::new(&config.settings.log_file)));
+    // Путь к логу резолвится в рантайме: на unix относительный путь — от
+    // XDG-каталога состояния (под systemd каталог запуска непредсказуем),
+    // на Windows — от каталога запуска (прежнее поведение).
+    let log_path = resolve_data_path(Path::new(&config.settings.log_file));
+    logging::init(Some(&log_path));
     logging::info(&format!(
         "mailnotify запущен; конфиг: {}",
         config_path.display()
     ));
 
-    // Защита от второго экземпляра: лок-файл с PID (пункт 10 ревью).
-    let instance_lock = acquire_instance_lock()?;
+    // Защита от второго экземпляра: лок-файл с PID и путём к конфигу
+    // (пункт 10 ревью; путь к конфигу в локе — item 7 ревью 0.2.0).
+    let instance_lock = acquire_instance_lock(&config_path)?;
 
     let sender_filter = filter::SenderFilter::new(&config.filter.senders, config.filter.mode);
     match sender_filter.mode() {
@@ -236,12 +241,20 @@ fn parse_args() -> Result<(Mode, PathBuf)> {
                 config_path = Some(PathBuf::from(path));
             }
             "-h" | "--help" => {
+                // Дефолтный путь к конфигу различается по платформам
+                // (item 3 ревью 0.2.0): на unix — XDG-каталог, Windows — рядом с exe.
+                #[cfg(unix)]
+                let default_hint = "По умолчанию (Linux/Unix) берётся \
+                                    $XDG_CONFIG_HOME/mailnotify/config.toml \
+                                    (фолбэк $HOME/.config/mailnotify/config.toml).";
+                #[cfg(not(unix))]
+                let default_hint = "По умолчанию берётся config.toml рядом с исполняемым файлом.";
                 println!(
                     "mailnotify — коннектор «любая почта → Telegram-бот».\n\n\
                      Использование:\n\
                      \x20 mailnotify [-c <путь к config.toml>]        демон (уведомления о письмах)\n\
                      \x20 mailnotify onboard [-c <путь к config.toml>] мастер настройки (TUI)\n\n\
-                     По умолчанию берётся config.toml рядом с исполняемым файлом.\n\
+                     {default_hint}\n\
                      Если config.toml отсутствует, демон запускает мастер настройки (onboard)."
                 );
                 std::process::exit(0);
@@ -252,8 +265,23 @@ fn parse_args() -> Result<(Mode, PathBuf)> {
     Ok((mode, config_path.unwrap_or_else(default_config_path)))
 }
 
-/// Путь к конфигу демона по умолчанию: config.toml рядом с исполняемым файлом.
+/// Путь к конфигу демона по умолчанию.
+///
+/// На unix — per-user XDG-каталог конфигурации:
+/// $XDG_CONFIG_HOME/mailnotify/config.toml (фолбэк
+/// $HOME/.config/mailnotify/config.toml): каталог рядом с exe на Linux
+/// обычно read-only (/usr/bin), юзер туда не запишет. На Windows — как
+/// раньше: config.toml рядом с исполняемым файлом. Приоритет -c/--config
+/// сохраняется (parse_args).
 fn default_config_path() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(dir) = xdg_config_dir() {
+            return dir.join("config.toml");
+        }
+    }
+    // Windows: рядом с исполняемым файлом; на unix без XDG_CONFIG_HOME/HOME —
+    // тот же last-resort фолбэк.
     sibling_config_path("config.toml")
 }
 
@@ -265,13 +293,110 @@ fn sibling_config_path(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// Заблокировать запуск второго экземпляра демона: лок-файл с PID.
+/// Разрешить путь к data-файлу демона (лог, state-файл) в рантайме.
+///
+/// На unix относительный путь резолвится в per-user XDG-каталог состояния
+/// ($XDG_STATE_HOME/mailnotify, фолбэк $HOME/.local/state/mailnotify): под
+/// systemd/сервисом каталог запуска непредсказуем (CWD — /), и писать state/
+/// логи в системные каталоги юзер не может. Абсолютный путь — как есть.
+/// На Windows — относительный путь от каталога запуска (прежнее поведение).
+pub(crate) fn resolve_data_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    #[cfg(unix)]
+    {
+        xdg_state_dir().join(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// XDG-каталог конфигурации демона (unix): $XDG_CONFIG_HOME/mailnotify,
+/// фолбэк $HOME/.config/mailnotify; None — если ни то, ни другое не задано.
+#[cfg(unix)]
+fn xdg_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = absolute_env_dir("XDG_CONFIG_HOME") {
+        return Some(dir.join("mailnotify"));
+    }
+    home_dir().map(|home| home.join(".config").join("mailnotify"))
+}
+
+/// Per-user XDG-каталог состояния демона (unix): $XDG_STATE_HOME/mailnotify,
+/// фолбэк $HOME/.local/state/mailnotify; last resort — temp-каталог
+/// (когда HOME не задан; консистентно с фолбэком лок-файла).
+#[cfg(unix)]
+fn xdg_state_dir() -> PathBuf {
+    if let Some(dir) = absolute_env_dir("XDG_STATE_HOME") {
+        return dir.join("mailnotify");
+    }
+    if let Some(home) = home_dir() {
+        return home.join(".local").join("state").join("mailnotify");
+    }
+    // Last resort: ни XDG_STATE_HOME, ни HOME не заданы — temp-фолбэк
+    // (явные 0700 + однократное предупреждение; security-ревью item 2).
+    let dir = std::env::temp_dir().join("mailnotify");
+    prepare_temp_fallback_dir(&dir);
+    dir
+}
+
+/// Подготовить temp-фолбэк-каталог на unix (security-ревью item 2): temp
+/// world-writable и путь предсказуем — создаём каталог с явными 0700 (best
+/// effort: если каталог уже пре-создан чужим юзером, права могут не лечь)
+/// и один раз за запуск печатаем предупреждение в stderr (логгер на этих
+/// шагах ещё не инициализирован).
+#[cfg(unix)]
+fn prepare_temp_fallback_dir(dir: &Path) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "предупреждение: HOME/XDG не заданы — данные демона (state/лог/лок) \
+             в world-writable temp ({}); задайте HOME или XDG_STATE_HOME/XDG_CONFIG_HOME",
+            dir.display()
+        );
+    }
+    let _ = std::fs::create_dir_all(dir);
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+}
+
+/// Значение переменной окружения как абсолютный каталог (соглашение XDG:
+/// пути должны быть абсолютными; пустые/относительные значения игнорируются).
+#[cfg(unix)]
+fn absolute_env_dir(name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os(name)?);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Абсолютный путь домашнего каталога (unix): HOME, если задан и абсолютен.
+#[cfg(unix)]
+fn home_dir() -> Option<PathBuf> {
+    absolute_env_dir("HOME")
+}
+
+/// Заблокировать запуск второго экземпляра демона: лок-файл с PID и путём
+/// к конфигу.
 ///
 /// Файл создаётся атомарно (create_new). Если файл занят и процесс жив — это
-/// второй экземпляр (понятная ошибка, код 2). Если процесс мёртв (устаревший
+/// второй экземпляр (понятная ошибка, код 2; в сообщении — путь к конфигу
+/// занятого экземпляра, item 7 ревью 0.2.0). Если процесс мёртв (устаревший
 /// лок после сбоя) — захватываем файл.
-pub(crate) fn acquire_instance_lock() -> Result<InstanceLock> {
+pub(crate) fn acquire_instance_lock(config_path: &Path) -> Result<InstanceLock> {
     let path = instance_lock_path();
+    // Каталог лока может ещё не существовать (unix-фолбэк ~/.cache/mailnotify
+    // без XDG_RUNTIME_DIR): создаём best effort — при неудаче ошибку даст
+    // create_new ниже (с путём в сообщении).
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     loop {
         match std::fs::OpenOptions::new()
             .write(true)
@@ -281,15 +406,28 @@ pub(crate) fn acquire_instance_lock() -> Result<InstanceLock> {
             Ok(mut file) => {
                 use std::io::Write;
                 let _ = writeln!(file, "{}", std::process::id());
+                // Вторая строка — путь к конфигу этого экземпляра: по нему в
+                // ошибке показывают, какой конфиг занят другим демоном.
+                // Переводы строк в имени файла вырезаем (имя должно быть в одну строку).
+                let config_display = config_path.display().to_string();
+                let _ = writeln!(file, "{}", config_display.replace(['\r', '\n'], " "));
                 let _ = file.flush();
                 return Ok(InstanceLock { path });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if let Some(pid) = read_lock_pid(&path) {
                     if process_alive(pid) {
+                        // Показываем конфигу занятого экземпляра: если юзер
+                        // запустил второй демон с другим конфигом, сообщение
+                        // объясняет, почему запуск заблокирован (item 7).
+                        let other_config = read_lock_config(&path)
+                            .map(|config| format!(", конфиг: {config}"))
+                            .unwrap_or_default();
                         logging::error(&format!(
-                            "уже запущен другой экземпляр mailnotify (демон), PID {pid} — \
-                             лок: {}. Если это ошибка, удалите лок-файл и повторите запуск.",
+                            "уже запущен другой экземпляр mailnotify (демон), \
+                             PID {pid}{other_config} — лок: {}. mailnotify допускает \
+                             только один экземпляр; если это ошибка, удалите лок-файл \
+                             и повторите запуск.",
                             path.display()
                         ));
                         std::process::exit(2);
@@ -325,8 +463,9 @@ impl Drop for InstanceLock {
 /// На Linux это XDG_RUNTIME_DIR (/run/user/UID, режим 0700 — чужие пользователи
 /// не могут заранее создать там файл, пункт 8 аудита: world-writable /tmp
 /// позволял любому локальному юзеру пре-создать лок с живым PID и устроить DoS
-/// старта). На Windows/macOS `std::env::temp_dir()` уже per-user. Фолбэк —
-/// системный temp.
+/// старта). На unix без XDG_RUNTIME_DIR фолбэк — ~/.cache/mailnotify (тоже
+/// per-user; item 5 ревью 0.2.0). На Windows `std::env::temp_dir()` уже
+/// изолирован по пользователю.
 fn instance_lock_path() -> PathBuf {
     runtime_base_dir().join("mailnotify-daemon.lock")
 }
@@ -343,13 +482,43 @@ fn runtime_base_dir() -> PathBuf {
             }
         }
     }
-    // На Windows/macOS temp_dir() уже изолирован по пользователю.
-    std::env::temp_dir()
+    // Unix: per-user каталог вместо world-writable temp — иначе любой
+    // локальный юзер мог пре-создать лок с живым PID и устроить DoS старта
+    // (пункт 8 аудита, item 5 ревью 0.2.0). Без HOME — last-resort
+    // подкаталог в temp: явные 0700 + однократное предупреждение
+    // (security-ревью item 2).
+    #[cfg(unix)]
+    {
+        if let Some(home) = home_dir() {
+            return home.join(".cache").join("mailnotify");
+        }
+        let dir = std::env::temp_dir().join("mailnotify");
+        prepare_temp_fallback_dir(&dir);
+        dir
+    }
+    // На Windows temp_dir() уже изолирован по пользователю — без изменений.
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
 }
 
-/// Прочитать PID из лок-файла.
+/// Прочитать PID из лок-файла (первая строка; вторая — путь к конфигу).
 fn read_lock_pid(path: &Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().next()?.trim().parse().ok()
+}
+
+/// Прочитать путь к конфигу другого экземпляра из лок-файла (вторая строка).
+/// None — если лок старого формата (только PID) или строка пуста.
+fn read_lock_config(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = text.lines().nth(1)?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_string())
+    }
 }
 
 /// Жив ли процесс с данным PID.
@@ -368,6 +537,11 @@ fn process_alive(pid: u32) -> bool {
 }
 
 /// Жив ли процесс с данным PID.
+///
+/// Проверка через /proc рассчитана на Linux (там /proc — виртуальная ФС ядра).
+/// На других unix-системах (например macOS) /proc нет — проверка всегда
+/// давала бы «мертв» и лок угонялся бы; полноценная поддержка macOS
+/// потребовала бы ps/kqueue — вне поддерживаемых целей (Linux + Windows).
 #[cfg(not(windows))]
 fn process_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
@@ -613,15 +787,17 @@ pub(crate) mod logging {
         enable_utf8_console();
         let tz_offset_secs = detect_tz_offset_secs();
         let file = log_file.and_then(|path| {
+            // Каталог лога может ещё не существовать (дефолт на unix —
+            // XDG-каталог состояния): создаём best effort; если файл всё же
+            // не откроется, сработает предупреждение ниже (фолбэк в stdout).
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
+            }
             match OpenOptions::new().create(true).append(true).open(path) {
                 Ok(mut file) => {
-                    // Для нового файла пишем UTF-8 BOM: так содержимое
-                    // корректно читается, в том числе PowerShell 5.1 (Get-Content).
-                    if let Ok(metadata) = file.metadata() {
-                        if metadata.len() == 0 {
-                            let _ = file.write_all(&[0xEF, 0xBB, 0xBF]);
-                        }
-                    }
+                    // BOM нового файла — только для Windows (PowerShell 5.1);
+                    // на unix BOM не пишем (item 6 ревью 0.2.0).
+                    write_utf8_bom_if_empty(&mut file);
                     // Лог содержит PII (отправители/темы писем) — закрываем
                     // права до «только владелец» (0600 на unix). Best effort:
                     // ошибку не логируем (логгер ещё не готов), не роняем демон.
@@ -643,6 +819,24 @@ pub(crate) mod logging {
             tz_offset_secs,
         })));
     }
+
+    /// Дописать UTF-8 BOM в начало пустого файла лога. Нужен только
+    /// Windows: так содержимое корректно читается, в том числе PowerShell 5.1
+    /// (Get-Content). На unix BOM не пишем — стандартные инструменты (tail,
+    /// less, journalctl) читают UTF-8 и без него, а часть утилит показывает
+    /// его как мусор (item 6 ревью 0.2.0).
+    #[cfg(windows)]
+    fn write_utf8_bom_if_empty(file: &mut File) {
+        if let Ok(metadata) = file.metadata() {
+            if metadata.len() == 0 {
+                let _ = file.write_all(&[0xEF, 0xBB, 0xBF]);
+            }
+        }
+    }
+
+    /// См. #[cfg(windows)]-версию: на unix — no-op.
+    #[cfg(not(windows))]
+    fn write_utf8_bom_if_empty(_file: &mut File) {}
 
     /// Переключить кодовую страницу консоли на UTF-8 (65001),
     /// чтобы кириллица в stdout не превращалась в кашу.
@@ -805,6 +999,58 @@ pub(crate) mod logging {
             // До init() сообщения должны просто печататься в stdout.
             super::info("до инициализации");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_file_stores_pid_and_config_path() {
+        // Лок-файл: строка 1 — PID, строка 2 — путь к конфигу; PID читается
+        // только из первой строки (иначе «123\nпуть» не распарсится — item 7
+        // ревью 0.2.0). Лок старого формата (один PID) — конфиг неизвестен.
+        let dir = std::env::temp_dir().join(format!(
+            "mailnotify-lock-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Guard: каталог удаляется и на успех-пути, и при провале ассертов
+        // (паника раскручивает стек через Drop).
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = DirGuard(dir.clone());
+        let path = dir.join("mailnotify-daemon.lock");
+        let config = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!("{}\n{}\n", std::process::id(), config.display()),
+        )
+        .unwrap();
+        assert_eq!(read_lock_pid(&path), Some(std::process::id()));
+        assert_eq!(
+            read_lock_config(&path),
+            Some(config.display().to_string())
+        );
+        std::fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+        assert_eq!(read_lock_pid(&path), Some(std::process::id()));
+        assert_eq!(read_lock_config(&path), None);
+    }
+
+    #[test]
+    fn resolve_data_path_absolute_is_unchanged() {
+        // Абсолютный путь возвращается как есть на всех платформах.
+        // Относительный резолвится по-разному (unix — XDG-каталог состояния,
+        // Windows — каталог запуска); env-зависимые ветки здесь намеренно не
+        // проверяем: выставление переменных окружения гонится с другими
+        // тестами, запущенными в параллели.
+        let abs = std::env::temp_dir().join("mailnotify-data-test.log");
+        assert_eq!(resolve_data_path(&abs), abs);
     }
 }
 
