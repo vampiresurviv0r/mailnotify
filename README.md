@@ -4,6 +4,9 @@
 следит за IMAP-ящиком и присылает уведомление о новых письмах в Telegram через
 вашего собственного бота.
 
+Платформы: Windows, Linux, macOS, BSD (FreeBSD / OpenBSD / NetBSD — поддержка
+на уровне исходников).
+
 [Русский](#русский) · [English](#english)
 
 ---
@@ -141,7 +144,7 @@ https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64).
 **.deb** (рекомендуется):
 
 ```
-sudo apt install ./mailnotify_0.3.0_amd64.deb
+sudo apt install ./mailnotify_0.4.0_amd64.deb
 ```
 
 Пакет ставит `/usr/bin/mailnotify`, systemd user-unit
@@ -154,7 +157,7 @@ sudo apt install ./mailnotify_0.3.0_amd64.deb
 `lib/systemd/user/mailnotify.service`:
 
 ```
-tar -xzf mailnotify_0.3.0_linux-x86_64.tar.gz
+tar -xzf mailnotify_0.4.0_linux-x86_64.tar.gz
 # бинарь — в каталог из PATH (например ~/.local/bin):
 install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
 # (или системно: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
@@ -200,7 +203,7 @@ https://github.com/vampiresurviv0r/mailnotify/releases/latest. Архитект�
 
 ```
 # распакуйте tar.gz своей архитектуры (например arm64):
-tar -xzf mailnotify_0.3.0_macos-arm64.tar.gz
+tar -xzf mailnotify_0.4.0_macos-arm64.tar.gz
 # бинарь — в каталог из PATH (на Apple Silicon запись в /usr/local/bin
 # обычно требует sudo):
 sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify
@@ -263,6 +266,66 @@ UTC (часовой пояс на unix не определяется).
 
    makedepends (`cargo`) ставятся автоматически. При каждом релизе
    синхронизируйте `pkgver` с версией в Cargo.toml.
+
+#### BSD (FreeBSD / OpenBSD / NetBSD)
+
+Поддержка на уровне исходников: готовых BSD-бинарников нет (в CI нет
+BSD-раннеров), но код использует стандартные unix-механизмы (XDG-пути,
+SIGTERM, `ps -p <pid>` для проверки PID) — отдельные BSD-ветки не требуются.
+
+1. Установите Rust и OpenSSL (актуальные имена/версии — в pkg/ports своей
+   системы):
+   - FreeBSD: `pkg install rust openssl` (lang/rust + security/openssl);
+   - OpenBSD: `pkg_add rust` (бинарные пакеты lang/rust есть); OpenSSL в
+     базе — это LibreSSL (OpenBSD 7.7 — 4.1.0; openssl-sys 0.9.x
+     поддерживает LibreSSL 3.5–4.4.x и OpenSSL 1.0.2–4.x; на старых 7.x он
+     может быть < 3.5 — тогда поставьте OpenSSL: `pkg_add openssl`);
+   - NetBSD: `pkgin install rust` (pkgsrc, lang/rust); OpenSSL в базе
+     (фолбэк: pkgsrc security/openssl + buildlink3.mk).
+2. Соберите и установите (бинарь — в каталог из PATH):
+
+   ```
+   cargo build --release --locked
+   install -Dm755 target/release/mailnotify ~/.local/bin/mailnotify
+   # (или системно: sudo install -Dm755 target/release/mailnotify /usr/local/bin/mailnotify)
+   ```
+
+   Нужен Rust ≥ 1.88 (`rust-version` в Cargo.toml — максимум rust-version
+   закреплённых версий зависимостей).
+
+3. Пути и права — как на Linux (XDG): конфиг
+   `~/.config/mailnotify/config.toml` (держите права 0600: `chmod 600`;
+   пример — `config.example.toml` в репозитории), state/лог —
+   `~/.local/state/mailnotify/`, лок-файл — `~/.cache/mailnotify/`
+   (XDG_RUNTIME_DIR на BSD обычно не задан — работает per-user фолбэк
+   `~/.cache`).
+4. Первый запуск: `mailnotify onboard` ОДИН РАЗ в терминале (у rc.d/cron нет
+   TTY — мастер там не запустится).
+5. Автозапуск (основной способ — cron от своего пользователя: демон не
+   форкается в фон, а rc.d-скрипты исполняются от root):
+   - **рекомендуется — cron**: строка `@reboot /путь/к/mailnotify` в
+     `crontab -e` пользователя (под cron HOME задан — демон работает под
+     своим пользователем, конфиг/state/лог в его же XDG-каталогах);
+   - **системно — rc.d** (опционально): примеры в `packaging/bsd/` —
+     `mailnotify.rcd` (FreeBSD/NetBSD: обёртка daemon(8) + pidfile; на
+     NetBSD daemon(8) в базе нет — см. комментарий в файле) и
+     `mailnotify.rcd.openbsd` (OpenBSD: идиома rc.subr, rc_bg=YES).
+     **ВНИМАНИЕ:** rc.d исполняется от root — демон тоже будет работать от
+     root, его конфиг/state/лог окажутся в root-каталогах
+     (`/root/.config/...`, `/root/.local/state/...`), и пользовательский
+     `mailnotify onboard` этот конфиг не найдёт; per-user через rc.d вслепую
+     обещать нельзя (`${name}_user`/`daemon_user` сохраняют окружение
+     запускающего с HOME=root). Для user-level демона cron @reboot проще
+     и безопаснее.
+
+Скелетоны портов для всех трёх систем (FreeBSD ports, OpenBSD ports, pkgsrc) —
+в `packaging/bsd/`: это скелетоны, перед сабмитом в ports проверьте
+комментарии в файлах.
+
+> **Тестирование.** Поддержка не проверялась на реальном BSD-железе/VM (в CI
+> нет BSD-раннеров) — если что-то не так, заведите issue:
+> https://github.com/vampiresurviv0r/mailnotify/issues. DragonFly BSD —
+> вероятно работает (наследие FreeBSD), но не тестировалось.
 
 #### Сборка из исходников
 
@@ -504,12 +567,14 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` или удалите plist (см.
 - **Огромные письма.** Фетч письма ограничен: превью берётся частичным
   фетчем; полный фетч — только если письмо укладывается в бюджет
   (иначе превью помечается как обрезанное). Защита от DoS.
-- **Сборки для Linux/macOS.** Linux-пакеты — только x86_64, собраны на
+- **Сборки для Linux/macOS/BSD.** Linux-пакеты — только x86_64, собраны на
   Ubuntu 24.04 (glibc 2.39): на старых дистрибутивах (glibc < 2.35 —
   Ubuntu 20.04, Debian 11) могут не запуститься; для них — сборка из
   исходников. macOS-сборки (arm64 + кросс-сборка x86_64) делаются в CI на
   macos-latest. Для Arch Linux — PKGBUILD (`packaging/arch/PKGBUILD`) или
   сборка из исходников (см. «Arch Linux и дистрибутивы на его базе»).
+  BSD (FreeBSD/OpenBSD/NetBSD) — только исходники: BSD-раннеров в CI нет,
+  BSD-бинарников в релизе нет (см. «BSD (FreeBSD / OpenBSD / NetBSD)»).
 
 ### Структура проекта
 
@@ -529,6 +594,7 @@ install-autostart.ps1 — регистрация автозапуска в Windo
 packaging/linux/mailnotify.service — systemd user-unit для Linux
 packaging/macos/dev.vampiresurviv0r.mailnotify.plist — LaunchAgent для macOS
 packaging/arch/PKGBUILD — пакет для Arch Linux (сборка из исходников)
+packaging/bsd/ — BSD: пример rc.d-скрипта + скелетоны портов (FreeBSD/OpenBSD/NetBSD)
 ```
 
 ### Тесты
@@ -546,6 +612,9 @@ cargo test
 `mailnotify` is an open-source connector **"any mail → Telegram bot"**: a
 daemon on your computer watches your IMAP mailbox and sends you a
 notification about new mail in Telegram through your own bot.
+
+Platforms: Windows, Linux, macOS, BSD (FreeBSD / OpenBSD / NetBSD — source-level
+support).
 
 - Connects to your mailbox over IMAP (provider presets **mail.ru, gmail,
   yandex, outlook** or any custom server — `custom`).
@@ -679,7 +748,7 @@ https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64).
 **.deb** (recommended):
 
 ```
-sudo apt install ./mailnotify_0.3.0_amd64.deb
+sudo apt install ./mailnotify_0.4.0_amd64.deb
 ```
 
 The package installs `/usr/bin/mailnotify`, the systemd user-unit
@@ -692,7 +761,7 @@ The package installs `/usr/bin/mailnotify`, the systemd user-unit
 `lib/systemd/user/mailnotify.service`:
 
 ```
-tar -xzf mailnotify_0.3.0_linux-x86_64.tar.gz
+tar -xzf mailnotify_0.4.0_linux-x86_64.tar.gz
 # binary — into a directory in PATH (e.g. ~/.local/bin):
 install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
 # (or system-wide: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
@@ -738,7 +807,7 @@ architecture with `uname -m` (`arm64` — Apple Silicon, `x86_64` — Intel).
 
 ```
 # extract the tar.gz for your architecture (e.g. arm64):
-tar -xzf mailnotify_0.3.0_macos-arm64.tar.gz
+tar -xzf mailnotify_0.4.0_macos-arm64.tar.gz
 # binary — into a directory in PATH (on Apple Silicon writing to
 # /usr/local/bin usually requires sudo):
 sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify
@@ -804,6 +873,66 @@ timestamps — UTC (the timezone is not detected on unix).
 
    makedepends (`cargo`) is installed automatically. On every release, keep
    `pkgver` in sync with the version in Cargo.toml.
+
+#### BSD (FreeBSD / OpenBSD / NetBSD)
+
+Source-level support: there are no ready-made BSD binaries (there are no BSD
+runners in CI), but the code uses standard unix mechanisms (XDG paths,
+SIGTERM, `ps -p <pid>` for PID checks) — no separate BSD branches are needed.
+
+1. Install Rust and OpenSSL (check your system's pkg/ports for the actual
+   names/versions):
+   - FreeBSD: `pkg install rust openssl` (lang/rust + security/openssl);
+   - OpenBSD: `pkg_add rust` (binary lang/rust packages exist); OpenSSL is in
+     the base — it is LibreSSL (OpenBSD 7.7 — 4.1.0; openssl-sys 0.9.x
+     supports LibreSSL 3.5–4.4.x and OpenSSL 1.0.2–4.x; on older 7.x it may
+     be < 3.5 — in that case install OpenSSL: `pkg_add openssl`);
+   - NetBSD: `pkgin install rust` (pkgsrc, lang/rust); OpenSSL is in the base
+     (fallback: pkgsrc security/openssl + buildlink3.mk).
+2. Build and install (put the binary into a directory from PATH):
+
+   ```
+   cargo build --release --locked
+   install -Dm755 target/release/mailnotify ~/.local/bin/mailnotify
+   # (or system-wide: sudo install -Dm755 target/release/mailnotify /usr/local/bin/mailnotify)
+   ```
+
+   Rust ≥ 1.88 is required (`rust-version` in Cargo.toml — the maximum
+   rust-version of the pinned dependency versions).
+
+3. Paths and permissions — the same as on Linux (XDG): config
+   `~/.config/mailnotify/config.toml` (keep the permissions 0600: `chmod 600`;
+   the example is `config.example.toml` in the repository), state/log —
+   `~/.local/state/mailnotify/`, lock file — `~/.cache/mailnotify/`
+   (XDG_RUNTIME_DIR is usually not set on BSD — the per-user `~/.cache`
+   fallback kicks in).
+4. First run: `mailnotify onboard` ONCE in a terminal (rc.d/cron have no TTY —
+   the wizard won't start there).
+5. Autostart (the main way — cron as your own user: the daemon does not fork
+   to the background, and rc.d scripts run as root):
+   - **recommended — cron**: a `@reboot /path/to/mailnotify` line in your
+     user's `crontab -e` (HOME is set under cron — the daemon runs as your
+     user, config/state/log in its own XDG directories);
+   - **system-wide — rc.d** (optional): examples in `packaging/bsd/` —
+     `mailnotify.rcd` (FreeBSD/NetBSD: daemon(8) wrapper + pidfile; on
+     NetBSD there is no daemon(8) in base — see the comment in the file) and
+     `mailnotify.rcd.openbsd` (OpenBSD: rc.subr idiom, rc_bg=YES).
+     **NOTE:** rc.d runs as root — the daemon will run as root too, its
+     config/state/log will end up in the root directories
+     (`/root/.config/...`, `/root/.local/state/...`), and the user's
+     `mailnotify onboard` won't find that config; per-user via rc.d cannot be
+     promised blindly (`${name}_user`/`daemon_user` keep the invoking
+     environment with HOME=root). For a user-level daemon, cron @reboot is
+     simpler and safer.
+
+Port skeletons for all three systems (FreeBSD ports, OpenBSD ports, pkgsrc) —
+in `packaging/bsd/`: these are skeletons — before submitting to ports, check
+the comments in the files.
+
+> **Testing.** The support was not verified on real BSD hardware/VM (there are
+> no BSD runners in CI) — if something is off, open an issue:
+> https://github.com/vampiresurviv0r/mailnotify/issues. DragonFly BSD —
+> likely works (FreeBSD heritage), but was not tested.
 
 #### Build from source
 
@@ -1048,12 +1177,14 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove the plist (see
 - **Huge mail.** Message fetching is limited: the preview uses a partial
   fetch; a full fetch happens only if the message fits the budget (otherwise
   the preview is marked as truncated). DoS protection.
-- **Linux/macOS builds.** Linux packages are x86_64-only, built on Ubuntu
+- **Linux/macOS/BSD builds.** Linux packages are x86_64-only, built on Ubuntu
   24.04 (glibc 2.39): on older distributions (glibc < 2.35 — Ubuntu 20.04,
   Debian 11) they may not start; build from source for those. macOS builds
   (arm64 + cross-built x86_64) are produced in CI on macos-latest. For Arch
   Linux — PKGBUILD (`packaging/arch/PKGBUILD`) or build from source (see
-  "Arch Linux and distributions based on it").
+  "Arch Linux and distributions based on it"). BSD (FreeBSD/OpenBSD/NetBSD) —
+  source only: there are no BSD runners in CI, so there are no BSD binaries in
+  the release (see "BSD (FreeBSD / OpenBSD / NetBSD)").
 
 ### Project structure
 
@@ -1073,6 +1204,7 @@ install-autostart.ps1 — Windows autostart registration
 packaging/linux/mailnotify.service — systemd user-unit for Linux
 packaging/macos/dev.vampiresurviv0r.mailnotify.plist — LaunchAgent for macOS
 packaging/arch/PKGBUILD — Arch Linux package (build from source)
+packaging/bsd/ — BSD: example rc.d script + port skeletons (FreeBSD/OpenBSD/NetBSD)
 ```
 
 ### Tests

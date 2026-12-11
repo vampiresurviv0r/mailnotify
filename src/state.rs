@@ -133,7 +133,7 @@ impl StateStore {
             let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
             let tmp = tmp_path_for(&self.path, seq);
             // Каталог state-файла может ещё не существовать (дефолт на unix —
-            // per-user каталог состояния: Linux — XDG, macOS —
+            // per-user каталог состояния: Linux/BSD — XDG, macOS —
             // ~/Library/Application Support): создаём best effort; если не
             // выйдет, запись просто не состоится (state и так best effort).
             if let Some(parent) = tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -168,7 +168,7 @@ fn tmp_path_for(path: &Path, seq: usize) -> PathBuf {
 }
 
 /// Разрешить путь к файлу состояния: абсолютный — как есть; относительный на
-/// unix — от per-user каталога состояния (Linux — XDG: $XDG_STATE_HOME/
+/// unix — от per-user каталога состояния (Linux/BSD — XDG: $XDG_STATE_HOME/
 /// mailnotify, фолбэк $HOME/.local/state/mailnotify; macOS — нативный
 /// ~/Library/Application Support/mailnotify), на Windows — от каталога
 /// запуска (вся логика в crate::resolve_data_path).

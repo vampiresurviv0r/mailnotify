@@ -1,0 +1,3 @@
+# Плейсхолдер хешей distfiles (pkgsrc).
+# Перед сабмитом сгенерируйте хеши инструментарием pkgsrc (см. pkgsrc
+# guide, «Making your package work»). Хеши вручную не выдумывать.

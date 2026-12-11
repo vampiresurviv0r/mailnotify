@@ -718,7 +718,7 @@ impl Wizard {
 
 /// Записать сгенерированный конфиг демона (standalone: свой бот) в `config_path`.
 fn write_config(config_path: &Path, answers: &Answers) -> Result<()> {
-    // На дефолтном каталоге конфига (Linux — ~/.config/mailnotify, macOS —
+    // На дефолтном каталоге конфига (Linux/BSD — ~/.config/mailnotify, macOS —
     // ~/Library/Application Support/mailnotify) он может ещё не существовать
     // — создаём до бэкапа и до записи (item 2 ревью 0.2.0).
     if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -732,7 +732,7 @@ fn write_config(config_path: &Path, answers: &Answers) -> Result<()> {
     let mut toml = String::new();
     toml.push_str("# Конфигурация mailnotify, создана онбордингом.\n");
     toml.push_str("# Файл содержит секреты (токен бота, пароль приложения) — не коммитьте\n");
-    toml.push_str("# его в git (в .gitignore). На Linux/macOS держите права 0600: chmod 600.\n\n");
+    toml.push_str("# его в git (в .gitignore). На unix (Linux/macOS/BSD) держите права 0600: chmod 600.\n\n");
     // Секция бота: токен обязателен; chat_id — опционально (по умолчанию
     // определяется автоматически через getUpdates).
     toml.push_str("[telegram]\n");

@@ -1,0 +1,44 @@
+#!/bin/ksh
+#
+# Пример rc.d-скрипта демона mailnotify — OpenBSD (идиома rc.subr(8):
+# переменные daemon/daemon_flags, требуется ksh; без PROVIDE/REQUIRE/KEYWORD —
+# порядок и запуск через pkg_scripts в /etc/rc.conf.local).
+# Для FreeBSD/NetBSD используйте packaging/bsd/mailnotify.rcd — там другой
+# фреймворк (rcorder + rc.subr из /etc/rc.subr).
+#
+# КУДА КОПИРОВАТЬ:  /etc/rc.d/mailnotify
+# Права:            chmod 555 mailnotify
+# Включение:        rcctl enable mailnotify (добавит mailnotify в pkg_scripts
+#                   в /etc/rc.conf.local)
+# Управление:       rcctl start|stop|status|restart mailnotify
+#                   (или /etc/rc.d/mailnotify start|stop|status)
+#
+# Отличия от варианта FreeBSD/NetBSD:
+#  - скрипт на ksh: rc.subr проверяет KSH_VERSION — #!/bin/sh не подойдёт;
+#  - переменная `daemon` (путь к бинарю; обязана быть задана ДО source
+#    rc.subr) вместо command/command_args;
+#  - демон НЕ форкается в фон сам: rc_bg=YES заставляет rc.subr запустить
+#    его в фоне (rc.subr(8)) — обёртка daemon(8) не нужна;
+#  - SIGHUP не поддерживается: rc_reload=NO отключает действие reload
+#    (иначе `rcctl reload` пошлёт HUP и демон умрёт);
+#  - rc_stop_signal по умолчанию TERM — демон корректно обрабатывает его
+#    с 0.3.0; поиск процесса через pexp: pgrep -xf по полной командной
+#    строке, поэтому `mailnotify onboard` с демоном не спутается;
+#  - daemon_user по умолчанию root: конфиг/state/лог окажутся в root-
+#    каталогах (/root/.config/mailnotify/, /root/.local/state/mailnotify/),
+#    а пользовательский `mailnotify onboard` этот конфиг не найдёт. Для
+#    user-level демона проще и безопаснее cron @reboot от своего
+#    пользователя (см. README, «BSD (FreeBSD / OpenBSD / NetBSD)»).
+#    Per-user через rc.d вслепую обещать нельзя (daemon_user сохраняет
+#    окружение запускающего).
+#
+# Путь в `daemon` поправьте под свой путь установки.
+
+daemon="/usr/local/bin/mailnotify"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+rc_reload=NO
+
+rc_cmd $1

@@ -1,0 +1,5 @@
+$NetBSD$
+
+bin/mailnotify
+share/doc/mailnotify/README.md
+share/doc/mailnotify/LICENSE

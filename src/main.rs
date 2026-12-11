@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
     let config = config::Config::load(&config_path)?;
 
     // Путь к логу резолвится в рантайме: на unix относительный путь — от
-    // per-user каталога состояния (Linux — XDG, macOS — ~/Library/Application
+    // per-user каталога состояния (Linux/BSD — XDG, macOS — ~/Library/Application
     // Support; под systemd/launchd каталог запуска непредсказуем), на Windows
     // — от каталога запуска (прежнее поведение).
     let log_path = resolve_data_path(Path::new(&config.settings.log_file));
@@ -280,7 +280,7 @@ fn parse_args() -> Result<(Mode, PathBuf)> {
             }
             "-h" | "--help" => {
                 // Дефолтный путь к конфигу различается по платформам
-                // (item 3 ревью 0.2.0): на unix — per-user каталог (Linux —
+                // (item 3 ревью 0.2.0): на unix — per-user каталог (Linux/BSD —
                 // XDG, macOS — ~/Library), Windows — рядом с exe.
                 #[cfg(target_os = "macos")]
                 let default_hint = "По умолчанию (macOS) берётся \
@@ -311,7 +311,7 @@ fn parse_args() -> Result<(Mode, PathBuf)> {
 
 /// Путь к конфигу демона по умолчанию.
 ///
-/// На unix — per-user каталог конфигурации (config_dir): Linux — XDG
+/// На unix — per-user каталог конфигурации (config_dir): Linux/BSD — XDG
 /// ($XDG_CONFIG_HOME/mailnotify, фолбэк $HOME/.config/mailnotify), macOS —
 /// нативный ~/Library/Application Support/mailnotify: каталог рядом с exe
 /// на Linux обычно read-only (/usr/bin), юзер туда не запишет. На Windows —
@@ -340,7 +340,7 @@ fn sibling_config_path(name: &str) -> PathBuf {
 /// Разрешить путь к data-файлу демона (лог, state-файл) в рантайме.
 ///
 /// На unix относительный путь резолвится в per-user каталог состояния
-/// (state_dir): Linux — XDG ($XDG_STATE_HOME/mailnotify, фолбэк
+/// (state_dir): Linux/BSD — XDG ($XDG_STATE_HOME/mailnotify, фолбэк
 /// $HOME/.local/state/mailnotify), macOS — нативный
 /// ~/Library/Application Support/mailnotify: под systemd/launchd/сервисом
 /// каталог запуска непредсказуем (CWD — /), и писать state/логи в системные
@@ -467,7 +467,7 @@ fn home_dir() -> Option<PathBuf> {
 pub(crate) fn acquire_instance_lock(config_path: &Path) -> Result<InstanceLock> {
     let path = instance_lock_path();
     // Каталог лока может ещё не существовать (фолбэки: ~/.cache/mailnotify
-    // на Linux без XDG_RUNTIME_DIR, ~/Library/Caches/mailnotify на macOS):
+    // на Linux/BSD без XDG_RUNTIME_DIR, ~/Library/Caches/mailnotify на macOS):
     // создаём best effort — при неудаче ошибку даст create_new ниже (с путём
     // в сообщении).
     if let Some(parent) = path.parent() {
@@ -476,7 +476,7 @@ pub(crate) fn acquire_instance_lock(config_path: &Path) -> Result<InstanceLock> 
         // создаёт каталог по umask (022 → 0755), и другие локальные юзеры
         // могли бы просматривать его содержимое. XDG_RUNTIME_DIR не трогаем —
         // там права выставляет менеджер сессии (systemd/logind); для
-        // фолбэков (~/.cache/mailnotify на Linux, ~/Library/Caches/mailnotify
+        // фолбэков (~/.cache/mailnotify на Linux/BSD, ~/Library/Caches/mailnotify
         // на macOS) ставим 0700 зеркально temp-фолбэку. Best effort: ошибки
         // игнорируем (на Windows-ветке блок не компилируется).
         #[cfg(unix)]
@@ -917,7 +917,7 @@ pub(crate) mod logging {
         let tz_offset_secs = detect_tz_offset_secs();
         let file = log_file.and_then(|path| {
             // Каталог лога может ещё не существовать (дефолт на unix —
-            // per-user каталог состояния: Linux — XDG, macOS —
+            // per-user каталог состояния: Linux/BSD — XDG, macOS —
             // ~/Library/Application Support): создаём best effort; если файл
             // всё же не откроется, сработает предупреждение ниже (фолбэк в
             // stdout).
@@ -1177,7 +1177,7 @@ mod tests {
     fn resolve_data_path_absolute_is_unchanged() {
         // Абсолютный путь возвращается как есть на всех платформах.
         // Относительный резолвится по-разному (unix — per-user каталог
-        // состояния: Linux — XDG, macOS — ~/Library/Application Support;
+        // состояния: Linux/BSD — XDG, macOS — ~/Library/Application Support;
         // Windows — каталог запуска); env-зависимые ветки здесь намеренно не
         // проверяем: выставление переменных окружения гонится с другими
         // тестами, запущенными в параллели.

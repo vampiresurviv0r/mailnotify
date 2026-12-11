@@ -15,7 +15,7 @@
 #   sudo pacman -S openssl
 
 pkgname=mailnotify
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Open-source "any mail → Telegram bot" connector: an IMAP daemon that watches a mailbox of any provider and pushes notifications via your own Telegram bot'
 url='https://github.com/vampiresurviv0r/mailnotify'

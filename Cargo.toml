@@ -1,7 +1,11 @@
 [package]
 name = "mailnotify"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
+# MSRV: максимум rust-version закреплённых зависимостей (darling 0.24/icu_* 2.4/
+# encoding_rs 0.8.44 — 1.88; tokio 1.54 и mailparse/html2text — 1.85;
+# ratatui 0.29 — 1.74). Проверено по манифестам Exact-версий из Cargo.lock.
+rust-version = "1.88.0"
 description = "Открытый коннектор «любая почта → Telegram-бот»: демон следит за IMAP-ящиком любого провайдера и шлёт уведомления через вашего собственного бота"
 
 [dependencies]
@@ -22,7 +26,7 @@ crossterm = "0.28"
 
 # Метаданные Debian-пакета (крейт cargo-deb): .deb собирается в CI на Linux
 # (.github/workflows/release.yml) и публикуется в GitHub Releases.
-# Runtime-зависимость — системный OpenSSL (только Linux: imap → native-tls →
+# Runtime-зависимость — системный OpenSSL (Linux/BSD: imap → native-tls →
 # openssl-sys; на macOS native-tls использует Security.framework, на Windows —
 # schannel): libssl3 на Debian 12+/Ubuntu 22.04+; на Ubuntu 24.04 пакет
 # называется libssl3t64 (он Provides libssl3) — альтернатива покрывает оба
@@ -33,7 +37,7 @@ copyright = "2026, vampire survivor <vampiresurviv0r@users.noreply.github.com>"
 depends = "libssl3 | libssl3t64"
 section = "mail"
 priority = "optional"
-# Дефолтная revision у cargo-deb — «1» (файл стал бы mailnotify_0.3.0-1_amd64.deb);
+# Дефолтная revision у cargo-deb — «1» (файл стал бы mailnotify_0.4.0-1_amd64.deb);
 # пустая строка пропускает revision → имя совпадает с README и glob'ом в CI
 # (см. manifest_version_string в исходниках cargo-deb: Some("") — без дефиса).
 revision = ""
@@ -44,11 +48,13 @@ extended-description = """\
 собственного Telegram-бота (созданного через @BotFather). Фильтр отправителей \
 (whitelist/blacklist), наблюдение за папками. Конфиг/state/лог — XDG-каталоги \
 (~/.config/mailnotify, ~/.local/state/mailnotify); автозапуск — systemd \
-user-unit; macOS — нативные каталоги ~/Library и LaunchAgent. \
+user-unit; macOS — нативные каталоги ~/Library и LaunchAgent; BSD \
+(FreeBSD/OpenBSD/NetBSD) — поддержка на уровне исходников. \
 EN: IMAP-to-Telegram daemon — watches any provider's IMAP mailbox \
 and pushes notifications to your own Telegram bot; sender filter, folder \
 monitoring; XDG config/state/log paths (macOS — native ~/Library paths); \
-systemd user-unit / LaunchAgent for autostart."""
+systemd user-unit / LaunchAgent for autostart; BSD (FreeBSD/OpenBSD/NetBSD) — \
+source-level support."""
 assets = [
     ["target/release/mailnotify", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/mailnotify/README.md", "644"],

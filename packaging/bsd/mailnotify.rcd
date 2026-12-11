@@ -1,0 +1,89 @@
+#!/bin/sh
+#
+# Пример rc.d-скрипта демона mailnotify — FreeBSD и NetBSD
+# (идиома rcorder: PROVIDE/REQUIRE/KEYWORD + rc.subr).
+# Для OpenBSD используйте packaging/bsd/mailnotify.rcd.openbsd — там другой
+# фреймворк (ksh, переменные daemon/daemon_flags, без PROVIDE/REQUIRE/KEYWORD).
+#
+# КУДА КОПИРОВАТЬ:
+#   FreeBSD:          /usr/local/etc/rc.d/mailnotify
+#   NetBSD:           /etc/rc.d/mailnotify
+# Права:              chmod 555 mailnotify
+# Включение:          mailnotify_enable="YES" в /etc/rc.conf
+#                     (выключение — mailnotify_enable="NO"; точечные оверрайды —
+#                     /etc/rc.conf.d/mailnotify).
+# Управление:         FreeBSD:          service mailnotify start|stop|status
+#                     NetBSD:           /etc/rc.d/mailnotify start|stop|status
+#
+# Демон НЕ форкается в фон, а rc.subr исполняет `command` в foreground —
+# наивный скрипт заблокировал бы `service start` и загрузку. Решение для
+# FreeBSD — обёртка daemon(8): она отсоединяет процесс от терминала, пишет
+# pidfile (-p), а при остановке транслирует сигнал потомку.
+#
+# ВНИМАНИЕ: rc.d исполняется от root — демон тоже будет работать от root:
+# его конфиг/state/лог окажутся в root-каталогах (/root/.config/mailnotify/,
+# /root/.local/state/mailnotify/), а пользовательский `mailnotify onboard`
+# этот конфиг не найдёт. Для user-level демона проще и безопаснее cron
+# @reboot от своего пользователя (см. README, «BSD (FreeBSD / OpenBSD / NetBSD)»).
+# Per-user запуск через rc.d вслепую обещать нельзя: ${name}_user (FreeBSD,
+# su -m) сохраняет окружение запускающего (HOME=root).
+#
+# Демон корректно обрабатывает SIGTERM: `stop` через rc.d завершает его чисто.
+# Сигнал остановки по умолчанию TERM на всех трёх BSD (в OpenBSD это
+# rc_stop_signal из rc.subr(8)) — демон его обрабатывает с 0.3.0, доп. хуки
+# не нужны. NetBSD при halt init шлёт SIGTERM процессам — демон его обработает.
+
+# PROVIDE: mailnotify
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="mailnotify"
+rcvar="mailnotify_enable"
+
+load_rc_config $name
+
+: ${mailnotify_enable="NO"}
+
+# --- Вариант FreeBSD: обёртка daemon(8) + pidfile. ---
+# Путь к бинарю поправьте под свой путь установки (если ставили, например,
+# в ~/.local/bin — см. предупреждение про root выше).
+command="/usr/sbin/daemon"
+command_args="-f -p /var/run/mailnotify.pid /usr/local/bin/mailnotify"
+pidfile="/var/run/mailnotify.pid"
+# daemon(8): -f — перенаправить stdin/stdout/stderr в /dev/null (демон сам
+# пишет лог-файл), -p — pidfile дочернего процесса; при SIGTERM (stop)
+# daemon(8) транслирует сигнал потомку.
+#
+# procname — ОБЯЗАТЕЛЬНО для варианта с обёрткой: rc.subr берёт
+# _procname=${procname:-${command}}, т.е. по умолчанию procname="/usr/sbin/daemon";
+# но pidfile (-p у daemon(8)) содержит PID потомка mailnotify, а check_pidfile
+# сверяет его argv[0] ("/usr/local/bin/mailnotify") с вариантами procname —
+# не сматчится, и stop/status отрапоруют «not running». Явно указываем путь
+# реальному бинарю (NetBSD-варианту ниже procname не нужен: там command= —
+# сам демон).
+procname="/usr/local/bin/mailnotify"
+
+# --- Вариант NetBSD: daemon(8) в базе ОТСУТСТВУЕТ, а run_rc_command
+# исполняет команду в foreground (заблокирует загрузку) — свой start_cmd,
+# запускающий демон в фоне и пишущий pidfile (stop найдёт процесс через
+# check_pidfile и пошлёт TERM):
+#
+# command="/usr/local/bin/mailnotify"
+# pidfile="/var/run/mailnotify.pid"
+# command_args=""	# очистить устаревшее значение из FreeBSD-блока выше
+#
+# mailnotify_start()
+# {
+# 	# stdio — в /dev/null (демон сам пишет лог-файл), чтобы вывод не летел
+# 	# в boot-консоль:
+# 	${command} $rc_flags >/dev/null 2>&1 &
+# 	echo $! > ${pidfile}
+# }
+# start_cmd=mailnotify_start
+#
+# (Без pidfile stop откатится на check_process — сопоставление по имени
+# бинаря, которое сматчит и `mailnotify onboard`: то же имя.)
+
+run_rc_command "$1"

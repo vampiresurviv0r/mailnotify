@@ -1,0 +1,11 @@
+mailnotify is an open-source "any mail to Telegram bot" connector: a daemon
+on your computer watches the IMAP mailbox of any provider (mail.ru, gmail,
+yandex, outlook, or a custom server) and sends notifications about new mail
+to your own Telegram bot (created via @BotFather).
+
+Everything stays on your machine: the daemon connects to the mail server and
+to the Telegram Bot API directly from it — there is no shared hub and no
+third-party servers. Sender filtering (whitelist/blacklist), folder watching,
+a TUI setup wizard (mailnotify onboard). Config/state/log live in XDG
+directories (~/.config/mailnotify, ~/.local/state/mailnotify); autostart —
+cron @reboot or the example rc.d script (packaging/bsd/mailnotify.rcd).

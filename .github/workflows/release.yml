@@ -175,7 +175,7 @@ jobs:
       - name: Черновик notes релиза
         run: |
           cat > release-notes.md <<'EOF'
-          mailnotify — коннектор «любая почта → Telegram-бот». Пакеты: Linux (x86_64), macOS (arm64 + x86_64).
+          mailnotify — коннектор «любая почта → Telegram-бот». Пакеты: Linux (x86_64), macOS (arm64 + x86_64); BSD (FreeBSD/OpenBSD/NetBSD) — только исходники.
 
           **RU**
           - `.deb` (Ubuntu 22.04+/Debian 12+): `sudo apt install ./mailnotify_<версия>_amd64.deb`.
@@ -190,6 +190,10 @@ jobs:
           - Arch Linux и дистрибутивы на его базе: пакет из исходников через
             `packaging/arch/PKGBUILD` (`makepkg -p packaging/arch/PKGBUILD -si` —
             из чистого каталога); `tar.gz` тоже работает (нужен системный `openssl`).
+          - BSD (FreeBSD/OpenBSD/NetBSD): поддержка на уровне исходников — сборка
+            `cargo build --release --locked` + автозапуск rc.d/cron (пример
+            rc.d-скрипта — `packaging/bsd/mailnotify.rcd`, подробности — README);
+            BSD-раннеров в CI нет, BSD-бинарников в релизе нет.
           - Linux-автозапуск: сначала один раз `mailnotify onboard` в терминале, затем
             `systemctl --user enable --now mailnotify` (для работы без сессии —
             `sudo loginctl enable-linger` для вашего пользователя).
@@ -209,6 +213,10 @@ jobs:
           - Arch Linux and derivatives: build from source with
             `packaging/arch/PKGBUILD` (`makepkg -p packaging/arch/PKGBUILD -si`,
             from a clean directory); the `tar.gz` works too (system `openssl` required).
+          - BSD (FreeBSD/OpenBSD/NetBSD): source-level support — build with
+            `cargo build --release --locked` + rc.d/cron autostart (example
+            rc.d script — `packaging/bsd/mailnotify.rcd`; details in README);
+            there are no BSD runners in CI, and no BSD binaries in the release.
           - Linux autostart: run `mailnotify onboard` once in a terminal, then
             `systemctl --user enable --now mailnotify` (add `loginctl enable-linger`
             to run without an active session).
