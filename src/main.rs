@@ -74,8 +74,9 @@ async fn main() -> Result<()> {
     let config = config::Config::load(&config_path)?;
 
     // Путь к логу резолвится в рантайме: на unix относительный путь — от
-    // XDG-каталога состояния (под systemd каталог запуска непредсказуем),
-    // на Windows — от каталога запуска (прежнее поведение).
+    // per-user каталога состояния (Linux — XDG, macOS — ~/Library/Application
+    // Support; под systemd/launchd каталог запуска непредсказуем), на Windows
+    // — от каталога запуска (прежнее поведение).
     let log_path = resolve_data_path(Path::new(&config.settings.log_file));
     logging::init(Some(&log_path));
     logging::info(&format!(
@@ -196,9 +197,11 @@ async fn main() -> Result<()> {
         Arc::clone(&shutdown),
     ));
 
-    // Ждём Ctrl+C.
-    let _ = tokio::signal::ctrl_c().await;
-    logging::info("получен Ctrl+C — корректная остановка");
+    // Ждём сигнал остановки (Ctrl+C; на unix — также SIGTERM, см.
+    // wait_shutdown_signal), затем общий путь завершения: дренаж очереди,
+    // лог «остановлен», Drop лока.
+    let signal = wait_shutdown_signal().await;
+    logging::info(&format!("{signal} — корректная остановка"));
     shutdown.store(true, Ordering::Relaxed);
 
     // Финальный дренаж: даём задаче отправки дослать накопленное. Задача
@@ -215,6 +218,41 @@ async fn main() -> Result<()> {
     logging::info("mailnotify остановлен");
     drop(instance_lock);
     Ok(())
+}
+
+/// Ждём сигнал остановки и возвращаем его человекочитаемое имя для лога.
+///
+/// На unix обрабатывается также SIGTERM: `systemctl --user stop` и `launchctl
+/// bootout`/`kickstart -k` шлют именно его — без обработки демон погибал бы
+/// мгновенно (без дренажа очереди, без удаления лока, без лога остановки).
+/// Если зарегистрировать обработчик SIGTERM не удалось — деградируем до
+/// ожидания одного Ctrl+C (с предупреждением). Поведение Windows не
+/// меняется: только Ctrl+C.
+async fn wait_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => "получен Ctrl+C",
+                _ = sigterm.recv() => "получен SIGTERM",
+            },
+            Err(err) => {
+                logging::warn(&format!(
+                    "не удалось зарегистрировать обработчик SIGTERM: {err} — \
+                     жду только Ctrl+C"
+                ));
+                let _ = tokio::signal::ctrl_c().await;
+                "получен Ctrl+C"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Ждём Ctrl+C.
+        let _ = tokio::signal::ctrl_c().await;
+        "получен Ctrl+C"
+    }
 }
 
 /// Режим работы: демон или онбординг (мастер-опросник).
@@ -242,8 +280,14 @@ fn parse_args() -> Result<(Mode, PathBuf)> {
             }
             "-h" | "--help" => {
                 // Дефолтный путь к конфигу различается по платформам
-                // (item 3 ревью 0.2.0): на unix — XDG-каталог, Windows — рядом с exe.
-                #[cfg(unix)]
+                // (item 3 ревью 0.2.0): на unix — per-user каталог (Linux —
+                // XDG, macOS — ~/Library), Windows — рядом с exe.
+                #[cfg(target_os = "macos")]
+                let default_hint = "По умолчанию (macOS) берётся \
+                                    ~/Library/Application Support/mailnotify/config.toml \
+                                    (приоритет — $XDG_CONFIG_HOME/mailnotify/config.toml, \
+                                    если задан).";
+                #[cfg(all(unix, not(target_os = "macos")))]
                 let default_hint = "По умолчанию (Linux/Unix) берётся \
                                     $XDG_CONFIG_HOME/mailnotify/config.toml \
                                     (фолбэк $HOME/.config/mailnotify/config.toml).";
@@ -267,16 +311,16 @@ fn parse_args() -> Result<(Mode, PathBuf)> {
 
 /// Путь к конфигу демона по умолчанию.
 ///
-/// На unix — per-user XDG-каталог конфигурации:
-/// $XDG_CONFIG_HOME/mailnotify/config.toml (фолбэк
-/// $HOME/.config/mailnotify/config.toml): каталог рядом с exe на Linux
-/// обычно read-only (/usr/bin), юзер туда не запишет. На Windows — как
-/// раньше: config.toml рядом с исполняемым файлом. Приоритет -c/--config
+/// На unix — per-user каталог конфигурации (config_dir): Linux — XDG
+/// ($XDG_CONFIG_HOME/mailnotify, фолбэк $HOME/.config/mailnotify), macOS —
+/// нативный ~/Library/Application Support/mailnotify: каталог рядом с exe
+/// на Linux обычно read-only (/usr/bin), юзер туда не запишет. На Windows —
+/// как раньше: config.toml рядом с исполняемым файлом. Приоритет -c/--config
 /// сохраняется (parse_args).
 fn default_config_path() -> PathBuf {
     #[cfg(unix)]
     {
-        if let Some(dir) = xdg_config_dir() {
+        if let Some(dir) = config_dir() {
             return dir.join("config.toml");
         }
     }
@@ -295,18 +339,20 @@ fn sibling_config_path(name: &str) -> PathBuf {
 
 /// Разрешить путь к data-файлу демона (лог, state-файл) в рантайме.
 ///
-/// На unix относительный путь резолвится в per-user XDG-каталог состояния
-/// ($XDG_STATE_HOME/mailnotify, фолбэк $HOME/.local/state/mailnotify): под
-/// systemd/сервисом каталог запуска непредсказуем (CWD — /), и писать state/
-/// логи в системные каталоги юзер не может. Абсолютный путь — как есть.
-/// На Windows — относительный путь от каталога запуска (прежнее поведение).
+/// На unix относительный путь резолвится в per-user каталог состояния
+/// (state_dir): Linux — XDG ($XDG_STATE_HOME/mailnotify, фолбэк
+/// $HOME/.local/state/mailnotify), macOS — нативный
+/// ~/Library/Application Support/mailnotify: под systemd/launchd/сервисом
+/// каталог запуска непредсказуем (CWD — /), и писать state/логи в системные
+/// каталоги юзер не может. Абсолютный путь — как есть. На Windows —
+/// относительный путь от каталога запуска (прежнее поведение).
 pub(crate) fn resolve_data_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
     }
     #[cfg(unix)]
     {
-        xdg_state_dir().join(path)
+        state_dir().join(path)
     }
     #[cfg(not(unix))]
     {
@@ -316,26 +362,53 @@ pub(crate) fn resolve_data_path(path: &Path) -> PathBuf {
     }
 }
 
-/// XDG-каталог конфигурации демона (unix): $XDG_CONFIG_HOME/mailnotify,
-/// фолбэк $HOME/.config/mailnotify; None — если ни то, ни другое не задано.
+/// Per-user каталог конфигурации демона (unix).
+///
+/// $XDG_CONFIG_HOME/mailnotify имеет приоритет везде (соглашение XDG);
+/// фолбэк: Linux/BSD — $HOME/.config/mailnotify, macOS — нативный
+/// ~/Library/Application Support/mailnotify (~/Library per-user, по умолчанию
+/// 0700 — защита от чужих локальных юзеров сохраняется). None — если не
+/// задано ни XDG_CONFIG_HOME, ни HOME.
 #[cfg(unix)]
-fn xdg_config_dir() -> Option<PathBuf> {
+fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = absolute_env_dir("XDG_CONFIG_HOME") {
         return Some(dir.join("mailnotify"));
     }
-    home_dir().map(|home| home.join(".config").join("mailnotify"))
+    let home = home_dir()?;
+    #[cfg(target_os = "macos")]
+    {
+        Some(home.join("Library").join("Application Support").join("mailnotify"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(home.join(".config").join("mailnotify"))
+    }
 }
 
-/// Per-user XDG-каталог состояния демона (unix): $XDG_STATE_HOME/mailnotify,
-/// фолбэк $HOME/.local/state/mailnotify; last resort — temp-каталог
-/// (когда HOME не задан; консистентно с фолбэком лок-файла).
+/// Per-user каталог состояния демона (unix).
+///
+/// $XDG_STATE_HOME/mailnotify имеет приоритет везде; фолбэк: Linux/BSD —
+/// $HOME/.local/state/mailnotify, macOS — тот же нативный каталог, что и
+/// конфиг (~/Library/Application Support/mailnotify: config.toml + state +
+/// лог в одном месте). Last resort — temp-каталог (когда HOME не задан;
+/// консистентно с фолбэком лок-файла).
 #[cfg(unix)]
-fn xdg_state_dir() -> PathBuf {
+fn state_dir() -> PathBuf {
     if let Some(dir) = absolute_env_dir("XDG_STATE_HOME") {
         return dir.join("mailnotify");
     }
     if let Some(home) = home_dir() {
-        return home.join(".local").join("state").join("mailnotify");
+        #[cfg(target_os = "macos")]
+        {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("mailnotify");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return home.join(".local").join("state").join("mailnotify");
+        }
     }
     // Last resort: ни XDG_STATE_HOME, ни HOME не заданы — temp-фолбэк
     // (явные 0700 + однократное предупреждение; security-ревью item 2).
@@ -348,7 +421,9 @@ fn xdg_state_dir() -> PathBuf {
 /// world-writable и путь предсказуем — создаём каталог с явными 0700 (best
 /// effort: если каталог уже пре-создан чужим юзером, права могут не лечь)
 /// и один раз за запуск печатаем предупреждение в stderr (логгер на этих
-/// шагах ещё не инициализирован).
+/// шагах ещё не инициализирован). На macOS используется так же при unset
+/// HOME (тогда нативные пути ~/Library недоступны); текст предупреждения
+/// общий для всех unix-систем (HOME/XDG_* — актуальный совет и там, и там).
 #[cfg(unix)]
 fn prepare_temp_fallback_dir(dir: &Path) {
     static WARNED: AtomicBool = AtomicBool::new(false);
@@ -391,11 +466,32 @@ fn home_dir() -> Option<PathBuf> {
 /// лок после сбоя) — захватываем файл.
 pub(crate) fn acquire_instance_lock(config_path: &Path) -> Result<InstanceLock> {
     let path = instance_lock_path();
-    // Каталог лока может ещё не существовать (unix-фолбэк ~/.cache/mailnotify
-    // без XDG_RUNTIME_DIR): создаём best effort — при неудаче ошибку даст
-    // create_new ниже (с путём в сообщении).
+    // Каталог лока может ещё не существовать (фолбэки: ~/.cache/mailnotify
+    // на Linux без XDG_RUNTIME_DIR, ~/Library/Caches/mailnotify на macOS):
+    // создаём best effort — при неудаче ошибку даст create_new ниже (с путём
+    // в сообщении).
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        // Явные 0700 на каталог лока (security low №1): create_dir_all
+        // создаёт каталог по umask (022 → 0755), и другие локальные юзеры
+        // могли бы просматривать его содержимое. XDG_RUNTIME_DIR не трогаем —
+        // там права выставляет менеджер сессии (systemd/logind); для
+        // фолбэков (~/.cache/mailnotify на Linux, ~/Library/Caches/mailnotify
+        // на macOS) ставим 0700 зеркально temp-фолбэку. Best effort: ошибки
+        // игнорируем (на Windows-ветке блок не компилируется).
+        #[cfg(unix)]
+        {
+            let from_xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|dir| PathBuf::from(dir) == *parent)
+                .unwrap_or(false);
+            if !from_xdg_runtime {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    parent,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+        }
     }
     loop {
         match std::fs::OpenOptions::new()
@@ -463,14 +559,20 @@ impl Drop for InstanceLock {
 /// На Linux это XDG_RUNTIME_DIR (/run/user/UID, режим 0700 — чужие пользователи
 /// не могут заранее создать там файл, пункт 8 аудита: world-writable /tmp
 /// позволял любому локальному юзеру пре-создать лок с живым PID и устроить DoS
-/// старта). На unix без XDG_RUNTIME_DIR фолбэк — ~/.cache/mailnotify (тоже
-/// per-user; item 5 ревью 0.2.0). На Windows `std::env::temp_dir()` уже
-/// изолирован по пользователю.
+/// старта); без XDG_RUNTIME_DIR фолбэк — ~/.cache/mailnotify (тоже per-user;
+/// item 5 ревью 0.2.0). На macOS XDG_RUNTIME_DIR не используется: нативный
+/// ~/Library/Caches/mailnotify (~/Library per-user, по умолчанию 0700). На
+/// Windows `std::env::temp_dir()` уже изолирован по пользователю.
 fn instance_lock_path() -> PathBuf {
     runtime_base_dir().join("mailnotify-daemon.lock")
 }
 
 /// Per-user базовый каталог для лок-файлов (пункт 8 аудита).
+///
+/// Linux: XDG_RUNTIME_DIR (фолбэк ~/.cache/mailnotify); macOS: нативный
+/// ~/Library/Caches/mailnotify (XDG_RUNTIME_DIR намеренно не используем);
+/// прочие unix: ~/.cache/mailnotify; Windows: temp_dir() (уже изолирован
+/// по пользователю).
 fn runtime_base_dir() -> PathBuf {
     // На Linux XDG_RUNTIME_DIR per-user (0700) — чужие юзеры файл не пре-создадут.
     #[cfg(target_os = "linux")]
@@ -490,7 +592,17 @@ fn runtime_base_dir() -> PathBuf {
     #[cfg(unix)]
     {
         if let Some(home) = home_dir() {
-            return home.join(".cache").join("mailnotify");
+            // macOS: нативный per-user каталог ~/Library/Caches/mailnotify
+            // (~/Library по умолчанию 0700 — защита per-user сохраняется).
+            // Прочие unix: ~/.cache/mailnotify.
+            #[cfg(target_os = "macos")]
+            {
+                return home.join("Library").join("Caches").join("mailnotify");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return home.join(".cache").join("mailnotify");
+            }
         }
         let dir = std::env::temp_dir().join("mailnotify");
         prepare_temp_fallback_dir(&dir);
@@ -539,12 +651,29 @@ fn process_alive(pid: u32) -> bool {
 /// Жив ли процесс с данным PID.
 ///
 /// Проверка через /proc рассчитана на Linux (там /proc — виртуальная ФС ядра).
-/// На других unix-системах (например macOS) /proc нет — проверка всегда
-/// давала бы «мертв» и лок угонялся бы; полноценная поддержка macOS
-/// потребовала бы ps/kqueue — вне поддерживаемых целей (Linux + Windows).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn process_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Жив ли процесс с данным PID (macOS/BSD: /proc нет).
+///
+/// Проверка через `ps -p <pid> -o pid=`: вывод локали-независим — процесс
+/// жив, ps печатает PID и завершается с кодом 0; мёртв — пустой stdout и
+/// ненулевой код выхода (Command::output() при этом НЕ возвращает Err,
+/// поэтому проверяем и статус, и непустой stdout). Не смогли запустить ps —
+/// консервативно считаем живым (тот же стиль, что в Windows-ветке с
+/// tasklist: не отберём лок).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_alive(pid: u32) -> bool {
+    match std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .output()
+    {
+        Ok(out) => out.status.success() && !out.stdout.is_empty(),
+        // Не смогли проверить — считаем живым (консервативно, не отберём лок).
+        Err(_) => true,
+    }
 }
 
 /// Выставить права «только владелец» (0600) на unix. Файлы демона содержат
@@ -788,8 +917,10 @@ pub(crate) mod logging {
         let tz_offset_secs = detect_tz_offset_secs();
         let file = log_file.and_then(|path| {
             // Каталог лога может ещё не существовать (дефолт на unix —
-            // XDG-каталог состояния): создаём best effort; если файл всё же
-            // не откроется, сработает предупреждение ниже (фолбэк в stdout).
+            // per-user каталог состояния: Linux — XDG, macOS —
+            // ~/Library/Application Support): создаём best effort; если файл
+            // всё же не откроется, сработает предупреждение ниже (фолбэк в
+            // stdout).
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1045,12 +1176,26 @@ mod tests {
     #[test]
     fn resolve_data_path_absolute_is_unchanged() {
         // Абсолютный путь возвращается как есть на всех платформах.
-        // Относительный резолвится по-разному (unix — XDG-каталог состояния,
+        // Относительный резолвится по-разному (unix — per-user каталог
+        // состояния: Linux — XDG, macOS — ~/Library/Application Support;
         // Windows — каталог запуска); env-зависимые ветки здесь намеренно не
         // проверяем: выставление переменных окружения гонится с другими
         // тестами, запущенными в параллели.
         let abs = std::env::temp_dir().join("mailnotify-data-test.log");
         assert_eq!(resolve_data_path(&abs), abs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_alive_self_is_true_and_max_pid_false() {
+        // Собственный процесс жив: на linux /proc/<pid> существует, на
+        // macOS/BSD `ps -p <pid> -o pid=` печатает PID и выходит с кодом 0.
+        assert!(process_alive(std::process::id()));
+        // u32::MAX живым процессом быть не может ни на одном unix: на linux
+        // ядро не выдаёт pid больше kernel.max_pid (дефолт 32768, максимум
+        // 4194304 = 2^22 < 2^32-1), так что /proc/4294967295 не существует;
+        // на macOS/BSD ps вернёт ненулевой код и пустой stdout.
+        assert!(!process_alive(u32::MAX));
     }
 }
 

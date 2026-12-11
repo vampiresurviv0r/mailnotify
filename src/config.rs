@@ -319,12 +319,15 @@ pub struct Settings {
     /// подключения (см. README).
     pub reconnect_delay_secs: u64,
     /// Файл логов. Относительный путь резолвится в рантайме: на unix — от
-    /// XDG-каталога состояния ($XDG_STATE_HOME/mailnotify, фолбэк
-    /// $HOME/.local/state/mailnotify), на Windows — от каталога запуска.
+    /// per-user каталога состояния (Linux — XDG: $XDG_STATE_HOME/mailnotify,
+    /// фолбэк $HOME/.local/state/mailnotify; macOS — нативный
+    /// ~/Library/Application Support/mailnotify), на Windows — от каталога
+    /// запуска.
     pub log_file: String,
     /// Файл состояния (прогресс чтения last_uid/uidvalidity по ящикам);
-    /// относительный путь — как у log_file (unix — XDG-каталог состояния,
-    /// Windows — каталог запуска). Пишется демоном, не должен попадать в git.
+    /// относительный путь — как у log_file (unix — per-user каталог
+    /// состояния, Windows — каталог запуска). Пишется демоном, не должен
+    /// попадать в git.
     pub state_file: String,
 }
 

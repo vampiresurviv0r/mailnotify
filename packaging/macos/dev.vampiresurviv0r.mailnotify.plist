@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd user-agent демона mailnotify («любая почта → Telegram-бот»).
+
+     Порядок первого запуска (ВАЖНО: у launchd нет аналога StartLimitBurst —
+     без config.toml демон зовёт интерактивный мастер, падает без TTY и
+     KeepAlive перезапускает его каждые 10 секунд по кругу):
+       1) mailnotify onboard — ОДИН РАЗ в терминале (мастер интерактивный;
+          под launchd TTY нет);
+       2) скопируйте этот файл в ~/Library/LaunchAgents/:
+          mkdir -p ~/Library/LaunchAgents &&
+          cp dev.vampiresurviv0r.mailnotify.plist ~/Library/LaunchAgents/;
+       3) launchctl bootstrap gui/$(id -u) \
+              ~/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist
+
+     Остановка (временная выгрузка агента):
+       launchctl bootout gui/$(id -u)/dev.vampiresurviv0r.mailnotify
+     ВАЖНО: bootout НЕ отключает автозапуск — plist в ~/Library/LaunchAgents
+     подхватится снова при следующем входе в систему. Полное отключение:
+       launchctl disable gui/$(id -u)/dev.vampiresurviv0r.mailnotify
+     либо удалите файл plist.
+
+     Конфиг по умолчанию на macOS: ~/Library/Application Support/mailnotify/
+     config.toml (state/лог — в том же каталоге; лок —
+     ~/Library/Caches/mailnotify/mailnotify-daemon.lock).
+     Метки времени в логе демона — UTC (часовой пояс на unix не определяется).
+
+     StandardOutPath/StandardErrorPath намеренно НЕ заданы: launchd не
+     раскрывает ~ в этих путях, а демон пишет свой рабочий лог-файл
+     (~/Library/Application Support/mailnotify/mailnotify.log). Предстартовые
+     сообщения и паники в этот файл не попадают.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.vampiresurviv0r.mailnotify</string>
+	<key>ProgramArguments</key>
+	<array>
+		<!-- Если бинарь установлен не в /usr/local/bin (например в
+		     ~/.local/bin/mailnotify) — поправьте путь ниже. -->
+		<string>/usr/local/bin/mailnotify</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Аналог systemd Restart=on-failure: перезапуск только при ненулевом
+	     выходе / крахе (успешный выход — не трогаем). -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<!-- Аналог systemd RestartSec=10: минимальный интервал между
+	     перезапусками (защита от crash-loop). -->
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+</dict>
+</plist>

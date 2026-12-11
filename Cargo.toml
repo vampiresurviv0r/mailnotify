@@ -1,6 +1,6 @@
 [package]
 name = "mailnotify"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Открытый коннектор «любая почта → Telegram-бот»: демон следит за IMAP-ящиком любого провайдера и шлёт уведомления через вашего собственного бота"
 
@@ -22,16 +22,18 @@ crossterm = "0.28"
 
 # Метаданные Debian-пакета (крейт cargo-deb): .deb собирается в CI на Linux
 # (.github/workflows/release.yml) и публикуется в GitHub Releases.
-# Runtime-зависимость — системный OpenSSL (imap → native-tls → openssl-sys):
-# libssl3 на Debian 12+/Ubuntu 22.04+; на Ubuntu 24.04 пакет называется
-# libssl3t64 (он Provides libssl3) — альтернатива покрывает оба варианта.
+# Runtime-зависимость — системный OpenSSL (только Linux: imap → native-tls →
+# openssl-sys; на macOS native-tls использует Security.framework, на Windows —
+# schannel): libssl3 на Debian 12+/Ubuntu 22.04+; на Ubuntu 24.04 пакет
+# называется libssl3t64 (он Provides libssl3) — альтернатива покрывает оба
+# варианта.
 [package.metadata.deb]
 maintainer = "vampiresurviv0r <vampiresurviv0r@users.noreply.github.com>"
 copyright = "2026, vampire survivor <vampiresurviv0r@users.noreply.github.com>"
 depends = "libssl3 | libssl3t64"
 section = "mail"
 priority = "optional"
-# Дефолтная revision у cargo-deb — «1» (файл стал бы mailnotify_0.2.0-1_amd64.deb);
+# Дефолтная revision у cargo-deb — «1» (файл стал бы mailnotify_0.3.0-1_amd64.deb);
 # пустая строка пропускает revision → имя совпадает с README и glob'ом в CI
 # (см. manifest_version_string в исходниках cargo-deb: Some("") — без дефиса).
 revision = ""
@@ -42,9 +44,11 @@ extended-description = """\
 собственного Telegram-бота (созданного через @BotFather). Фильтр отправителей \
 (whitelist/blacklist), наблюдение за папками. Конфиг/state/лог — XDG-каталоги \
 (~/.config/mailnotify, ~/.local/state/mailnotify); автозапуск — systemd \
-user-unit. EN: IMAP-to-Telegram daemon — watches any provider's IMAP mailbox \
+user-unit; macOS — нативные каталоги ~/Library и LaunchAgent. \
+EN: IMAP-to-Telegram daemon — watches any provider's IMAP mailbox \
 and pushes notifications to your own Telegram bot; sender filter, folder \
-monitoring; XDG config/state/log paths; systemd user-unit for autostart."""
+monitoring; XDG config/state/log paths (macOS — native ~/Library paths); \
+systemd user-unit / LaunchAgent for autostart."""
 assets = [
     ["target/release/mailnotify", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/mailnotify/README.md", "644"],

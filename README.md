@@ -141,7 +141,7 @@ https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64).
 **.deb** (рекомендуется):
 
 ```
-sudo apt install ./mailnotify_0.2.0_amd64.deb
+sudo apt install ./mailnotify_0.3.0_amd64.deb
 ```
 
 Пакет ставит `/usr/bin/mailnotify`, systemd user-unit
@@ -154,7 +154,7 @@ sudo apt install ./mailnotify_0.2.0_amd64.deb
 `lib/systemd/user/mailnotify.service`:
 
 ```
-tar -xzf mailnotify_0.2.0_linux-x86_64.tar.gz
+tar -xzf mailnotify_0.3.0_linux-x86_64.tar.gz
 # бинарь — в каталог из PATH (например ~/.local/bin):
 install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
 # (или системно: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
@@ -185,9 +185,84 @@ systemctl --user daemon-reload
 - state-файл и лог — `$XDG_STATE_HOME/mailnotify/` (фолбэк
   `~/.local/state/mailnotify/`): `mailnotify-state.json` и `mailnotify.log`.
 
-Относительные `log_file`/`state_file` в конфиге на Linux резолвятся от
-XDG-каталога состояния (не от каталога запуска). Путь к конфигу можно
-переопределить: `mailnotify -c <путь>`.
+Относительные `log_file`/`state_file` в конфиге на Linux и macOS резолвятся
+от per-user каталога состояния (Linux — XDG, macOS —
+`~/Library/Application Support`; не от каталога запуска). Путь к конфигу
+можно переопределить: `mailnotify -c <путь>`.
+
+#### Установка на macOS (tar.gz)
+
+Готовые пакеты — в GitHub Releases:
+https://github.com/vampiresurviv0r/mailnotify/releases/latest. Архитектуру
+проверьте командой `uname -m` (`arm64` — Apple Silicon, `x86_64` — Intel).
+
+> **Минимальная система:** macOS 12+.
+
+```
+# распакуйте tar.gz своей архитектуры (например arm64):
+tar -xzf mailnotify_0.3.0_macos-arm64.tar.gz
+# бинарь — в каталог из PATH (на Apple Silicon запись в /usr/local/bin
+# обычно требует sudo):
+sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify
+# (или per-user без sudo: install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
+#  — тогда поправьте ProgramArguments в plist под свой путь, см. ниже)
+# мастер настройки — ОДИН РАЗ в терминале (у launchd нет TTY):
+mailnotify onboard
+# автозапуск — LaunchAgent (файл из архива):
+mkdir -p ~/Library/LaunchAgents
+install -m644 mailnotify/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist
+# остановить агента (временная выгрузка):
+launchctl bootout gui/$(id -u)/dev.vampiresurviv0r.mailnotify
+```
+
+LaunchAgent из архива настроен на `/usr/local/bin/mailnotify` — если бинарь
+поставлен в другое место (например `~/.local/bin/mailnotify`), поправьте
+`ProgramArguments` в plist до bootstrap (по образцу заметки в Linux-юните).
+
+> **Порядок важен:** сначала `mailnotify onboard`, потом `bootstrap`. У
+> launchd нет защиты от crash-loop (аналога systemd StartLimitBurst): без
+> `config.toml` демон пытается запустить интерактивный мастер, падает, а
+> KeepAlive перезапускает его каждые 10 секунд. Останов — `bootout` (см.
+> выше); учтите: bootout НЕ отключает автозапуск — plist в
+> `~/Library/LaunchAgents` подхватится снова при следующем входе; полное
+> отключение — `launchctl disable gui/$(id -u)/dev.vampiresurviv0r.mailnotify`
+> или удалите plist.
+
+> **Gatekeeper/Rosetta.** Бинарь не подписан: при скачивании через браузер
+> macOS может заблокировать первый запуск (см. Траблшутинг). Для x86_64-сборки
+> на Apple Silicon нужен Rosetta 2: `softwareupdate --install-rosetta`.
+
+**Где конфиг/state/лог на macOS** (нативные каталоги):
+
+- конфиг — `~/Library/Application Support/mailnotify/config.toml`
+  (приоритет — `$XDG_CONFIG_HOME/mailnotify/config.toml`, если задан и абсолютен);
+- state-файл и лог — в том же каталоге (единое место хранения):
+  `mailnotify-state.json` и `mailnotify.log`;
+- лок-файл — `~/Library/Caches/mailnotify/mailnotify-daemon.lock`.
+
+`~/Library` per-user (по умолчанию 0700) — защита конфиг/state/лог от других
+локальных юзеров сохраняется. Рабочий лог пишет сам демон (у launchd не
+заданы StandardOutPath/StandardErrorPath — launchd не раскрывает в них `~`;
+предстартовые сообщения и паники в файл не попадают). Метки времени в логе —
+UTC (часовой пояс на unix не определяется).
+
+#### Arch Linux и дистрибутивы на его базе
+
+1. **tar.gz** работает из коробки (Arch совместим — glibc back-compat):
+   ставьте бинарь и запускайте как описано выше; нужен только системный
+   OpenSSL: `sudo pacman -S openssl`.
+2. **Пакет из исходников** — PKGBUILD в репозитории
+   (`packaging/arch/PKGBUILD`, собирает релизный тег `v<pkgver>` с GitHub):
+
+   ```
+   # из чистого каталога — makepkg создаёт ./src и ./pkg в CWD:
+   mkdir -p ~/mailnotify-build && cd ~/mailnotify-build
+   makepkg -p <путь-к-репо>/packaging/arch/PKGBUILD -si
+   ```
+
+   makedepends (`cargo`) ставятся автоматически. При каждом релизе
+   синхронизируйте `pkgver` с версией в Cargo.toml.
 
 #### Сборка из исходников
 
@@ -242,9 +317,10 @@ cp config.example.toml config.toml
 Минимальный набор: `[telegram]` с `bot_token` (и опционально `chat_id`),
 блок `[[mailboxes]]`, `[filter]`, `[settings]`. На Linux: `chmod 600 config.toml`.
 Запуск: `mailnotify [-c путь_к_config.toml]`. Путь по умолчанию: на Windows —
-`config.toml` рядом с исполняемым файлом; на Linux/Unix —
+`config.toml` рядом с исполняемым файлом; на Linux —
 `$XDG_CONFIG_HOME/mailnotify/config.toml` (фолбэк
-`~/.config/mailnotify/config.toml`).
+`~/.config/mailnotify/config.toml`); на macOS —
+`~/Library/Application Support/mailnotify/config.toml`.
 
 #### Автозапуск
 
@@ -282,6 +358,23 @@ journalctl --user -u mailnotify -f     # смотреть логи
 Чтобы демон работал и без активного входа в систему, включите linger:
 `sudo loginctl enable-linger $USER` — без него после выхода из сессии демон
 остановится.
+
+**macOS** — LaunchAgent (`packaging/macos/dev.vampiresurviv0r.mailnotify.plist`;
+в tar.gz — под `Library/LaunchAgents/`). Сначала один раз `mailnotify onboard`
+в терминале (у launchd нет TTY), затем зарегистрируйте агента:
+
+```
+mkdir -p ~/Library/LaunchAgents
+install -m644 mailnotify/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist
+# остановить:
+launchctl bootout gui/$(id -u)/dev.vampiresurviv0r.mailnotify
+```
+
+bootout не отключает автозапуск (plist в `~/Library/LaunchAgents` подхватится
+снова при следующем входе); полное отключение — `launchctl disable
+gui/$(id -u)/dev.vampiresurviv0r.mailnotify` или удалите plist (см.
+«Установка на macOS»).
 
 ### Whitelist/blacklist, папки и пресеты
 
@@ -326,16 +419,32 @@ journalctl --user -u mailnotify -f     # смотреть логи
   (по умолчанию `mailnotify.log`): на Windows относительный путь — от
   каталога запуска (под Task Scheduler рабочий каталог задаёт скрипт
   `install-autostart.ps1`); на Linux — от XDG-каталога состояния
-  (`~/.local/state/mailnotify/mailnotify.log`). Под systemd смотрите также
-  журнал юнита: `journalctl --user -u mailnotify -f`. Лог содержит PII
-  (см. «Ограничения») и не ротируется.
+  (`~/.local/state/mailnotify/mailnotify.log`); на macOS — от
+  `~/Library/Application Support/mailnotify/mailnotify.log`. Под systemd
+  смотрите также журнал юнита: `journalctl --user -u mailnotify -f`. Лог
+  содержит PII (см. «Ограничения») и не ротируется.
 - **Linux: демон не запускается под systemd.** Проверьте: (1) запускался ли
   `mailnotify onboard` в терминале — мастер интерактивный, под systemd он
   вернёт ошибку «нет TTY» (конфиг должен быть создан заранее);
   (2) `sudo loginctl enable-linger $USER` — нужен для работы без сессии;
   (3) журнал — `journalctl --user -u mailnotify`; (4) в ошибке про лок-файл
   указан путь: на Linux это `$XDG_RUNTIME_DIR/mailnotify-daemon.lock`
-  (фолбэк `~/.cache/mailnotify/`) — удалите файл, если процесс мёртв.
+  (фолбэк `~/.cache/mailnotify/`), на macOS —
+  `~/Library/Caches/mailnotify/mailnotify-daemon.lock` — удалите файл, если
+  процесс мёртв.
+- **macOS: бинарь заблокирован / не запускается.** Бинарь не подписан: при
+  скачивании через браузер ставится атрибут `com.apple.quarantine` — снимите
+  его командой `xattr -dr com.apple.quarantine <путь>/mailnotify` (или
+  System Settings → Privacy & Security → «Открыть в любом случае»). Для
+  x86_64-сборки на Apple Silicon нужен Rosetta 2:
+  `softwareupdate --install-rosetta`.
+- **macOS: демон не запускается / перезапускается под launchd.** Проверьте:
+  (1) запускался ли `mailnotify onboard` в терминале (у launchd нет TTY —
+  без `config.toml` агент попадает в цикл перезапусков каждые 10 секунд);
+  (2) состояние агента — `launchctl print
+  gui/$(id -u)/dev.vampiresurviv0r.mailnotify`; (3) в ошибке про лок-файл
+  указан путь: на macOS это `~/Library/Caches/mailnotify/mailnotify-daemon.lock`
+  — удалите файл, если процесс мёртв.
 - **Апгрейд с 0.1.0.** Не запускайте старую и новую версии одновременно на
   одной машине: лок-файл новой версии двухстрочный (PID + путь к конфигу),
   старый демон его не распарсит и может счесть лок устаревшим. Обновляйтесь
@@ -395,9 +504,12 @@ journalctl --user -u mailnotify -f     # смотреть логи
 - **Огромные письма.** Фетч письма ограничен: превью берётся частичным
   фетчем; полный фетч — только если письмо укладывается в бюджет
   (иначе превью помечается как обрезанное). Защита от DoS.
-- **Сборки для Linux.** Пакеты — только x86_64, собраны на Ubuntu 24.04
-  (glibc 2.39): на старых дистрибутивах (glibc < 2.35 — Ubuntu 20.04,
-  Debian 11) могут не запуститься; для них — сборка из исходников.
+- **Сборки для Linux/macOS.** Linux-пакеты — только x86_64, собраны на
+  Ubuntu 24.04 (glibc 2.39): на старых дистрибутивах (glibc < 2.35 —
+  Ubuntu 20.04, Debian 11) могут не запуститься; для них — сборка из
+  исходников. macOS-сборки (arm64 + кросс-сборка x86_64) делаются в CI на
+  macos-latest. Для Arch Linux — PKGBUILD (`packaging/arch/PKGBUILD`) или
+  сборка из исходников (см. «Arch Linux и дистрибутивы на его базе»).
 
 ### Структура проекта
 
@@ -415,6 +527,8 @@ src/
 config.example.toml — пример конфига демона
 install-autostart.ps1 — регистрация автозапуска в Windows
 packaging/linux/mailnotify.service — systemd user-unit для Linux
+packaging/macos/dev.vampiresurviv0r.mailnotify.plist — LaunchAgent для macOS
+packaging/arch/PKGBUILD — пакет для Arch Linux (сборка из исходников)
 ```
 
 ### Тесты
@@ -565,7 +679,7 @@ https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64).
 **.deb** (recommended):
 
 ```
-sudo apt install ./mailnotify_0.2.0_amd64.deb
+sudo apt install ./mailnotify_0.3.0_amd64.deb
 ```
 
 The package installs `/usr/bin/mailnotify`, the systemd user-unit
@@ -578,7 +692,7 @@ The package installs `/usr/bin/mailnotify`, the systemd user-unit
 `lib/systemd/user/mailnotify.service`:
 
 ```
-tar -xzf mailnotify_0.2.0_linux-x86_64.tar.gz
+tar -xzf mailnotify_0.3.0_linux-x86_64.tar.gz
 # binary — into a directory in PATH (e.g. ~/.local/bin):
 install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
 # (or system-wide: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
@@ -609,9 +723,87 @@ onboard` — see "Setup wizard"), then set up autostart (see "Autostart").
 - state file and log — `$XDG_STATE_HOME/mailnotify/` (fallback
   `~/.local/state/mailnotify/`): `mailnotify-state.json` and `mailnotify.log`.
 
-Relative `log_file`/`state_file` in the config resolve on Linux from the XDG
-state directory (not from the launch directory). The config path can be
-overridden: `mailnotify -c <path>`.
+Relative `log_file`/`state_file` in the config resolve on Linux and macOS
+from the per-user state directory (Linux — XDG, macOS —
+`~/Library/Application Support`; not from the launch directory). The config
+path can be overridden: `mailnotify -c <path>`.
+
+#### Install on macOS (tar.gz)
+
+Ready-made packages are in GitHub Releases:
+https://github.com/vampiresurviv0r/mailnotify/releases/latest. Check your
+architecture with `uname -m` (`arm64` — Apple Silicon, `x86_64` — Intel).
+
+> **Minimum system:** macOS 12+.
+
+```
+# extract the tar.gz for your architecture (e.g. arm64):
+tar -xzf mailnotify_0.3.0_macos-arm64.tar.gz
+# binary — into a directory in PATH (on Apple Silicon writing to
+# /usr/local/bin usually requires sudo):
+sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify
+# (or per-user without sudo: install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
+#  — then fix ProgramArguments in the plist to your path, see below)
+# setup wizard — ONCE in a terminal (launchd has no TTY):
+mailnotify onboard
+# autostart — LaunchAgent (file from the archive):
+mkdir -p ~/Library/LaunchAgents
+install -m644 mailnotify/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist
+# stop the agent (temporary unload):
+launchctl bootout gui/$(id -u)/dev.vampiresurviv0r.mailnotify
+```
+
+The LaunchAgent from the archive expects `/usr/local/bin/mailnotify` — if the
+binary was installed elsewhere (e.g. `~/.local/bin/mailnotify`), fix
+`ProgramArguments` in the plist before bootstrap (like the note in the Linux
+systemd unit).
+
+> **Order matters:** first `mailnotify onboard`, then `bootstrap`. launchd has
+> no crash-loop protection (no analog of systemd StartLimitBurst): without
+> `config.toml` the daemon tries to start the interactive wizard, fails, and
+> KeepAlive restarts it every 10 seconds. Stop — `bootout` (see above); note:
+> bootout does NOT disable autostart — a plist in `~/Library/LaunchAgents` is
+> picked up again on the next login; full disable —
+> `launchctl disable gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove
+> the plist.
+
+> **Gatekeeper/Rosetta.** The binary is not code-signed: when downloaded via
+> a browser, macOS may block the first launch (see Troubleshooting). The
+> x86_64 build on Apple Silicon needs Rosetta 2:
+> `softwareupdate --install-rosetta`.
+
+**Where config/state/log live on macOS** (native paths):
+
+- config — `~/Library/Application Support/mailnotify/config.toml` (priority —
+  `$XDG_CONFIG_HOME/mailnotify/config.toml`, if set and absolute);
+- state file and log — in the same directory (single storage location):
+  `mailnotify-state.json` and `mailnotify.log`;
+- lock file — `~/Library/Caches/mailnotify/mailnotify-daemon.lock`.
+
+`~/Library` is per-user (0700 by default) — protection of config/state/log
+from other local users is preserved. The daemon writes the working log itself
+(launchd's StandardOutPath/StandardErrorPath are not set — launchd does not
+expand `~` in them; pre-start messages and panics never reach the file). Log
+timestamps — UTC (the timezone is not detected on unix).
+
+#### Arch Linux and distributions based on it
+
+1. **tar.gz** works out of the box (Arch is compatible — glibc back-compat):
+   install the binary and run it as described above; only the system OpenSSL
+   is required: `sudo pacman -S openssl`.
+2. **Package from source** — PKGBUILD in the repository
+   (`packaging/arch/PKGBUILD`, builds the release tag `v<pkgver>` from
+   GitHub):
+
+   ```
+   # from a clean directory — makepkg creates ./src and ./pkg in the CWD:
+   mkdir -p ~/mailnotify-build && cd ~/mailnotify-build
+   makepkg -p <path-to-repo>/packaging/arch/PKGBUILD -si
+   ```
+
+   makedepends (`cargo`) is installed automatically. On every release, keep
+   `pkgver` in sync with the version in Cargo.toml.
 
 #### Build from source
 
@@ -666,9 +858,10 @@ cp config.example.toml config.toml
 Minimal set: `[telegram]` with `bot_token` (and optionally `chat_id`),
 a `[[mailboxes]]` block, `[filter]`, `[settings]`. On Linux:
 `chmod 600 config.toml`. Run: `mailnotify [-c path/to/config.toml]`.
-Default path: on Windows — `config.toml` next to the executable; on
-Linux/Unix — `$XDG_CONFIG_HOME/mailnotify/config.toml` (fallback
-`~/.config/mailnotify/config.toml`).
+Default path: on Windows — `config.toml` next to the executable; on Linux —
+`$XDG_CONFIG_HOME/mailnotify/config.toml` (fallback
+`~/.config/mailnotify/config.toml`); on macOS —
+`~/Library/Application Support/mailnotify/config.toml`.
 
 #### Autostart
 
@@ -705,6 +898,24 @@ journalctl --user -u mailnotify -f     # watch the logs
 To keep the daemon running without an active login session, enable linger:
 `sudo loginctl enable-linger $USER` — without it, the daemon stops when you
 log out.
+
+**macOS** — LaunchAgent
+(`packaging/macos/dev.vampiresurviv0r.mailnotify.plist`; in the tar.gz — under
+`Library/LaunchAgents/`). First run `mailnotify onboard` once in a terminal
+(launchd has no TTY), then register the agent:
+
+```
+mkdir -p ~/Library/LaunchAgents
+install -m644 mailnotify/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist
+# stop:
+launchctl bootout gui/$(id -u)/dev.vampiresurviv0r.mailnotify
+```
+
+bootout does not disable autostart (a plist in `~/Library/LaunchAgents` is
+picked up again on the next login); full disable — `launchctl disable
+gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove the plist (see
+"Install on macOS").
 
 ### Whitelist/blacklist, folders and presets
 
@@ -748,7 +959,8 @@ log out.
   and to the `log_file` (default `mailnotify.log`): on Windows a relative
   path resolves from the launch directory (under Task Scheduler the working
   directory is set by the `install-autostart.ps1` script); on Linux — from
-  the XDG state directory (`~/.local/state/mailnotify/mailnotify.log`).
+  the XDG state directory (`~/.local/state/mailnotify/mailnotify.log`); on
+  macOS — from `~/Library/Application Support/mailnotify/mailnotify.log`.
   Under systemd also watch the unit journal:
   `journalctl --user -u mailnotify -f`. The log contains PII (see
   "Limitations") and is not rotated.
@@ -759,7 +971,23 @@ log out.
   run without a login session; (3) the journal —
   `journalctl --user -u mailnotify`; (4) a lock-file error mentions the
   path: on Linux it is `$XDG_RUNTIME_DIR/mailnotify-daemon.lock` (fallback
-  `~/.cache/mailnotify/`) — remove the file if the process is dead.
+  `~/.cache/mailnotify/`), on macOS —
+  `~/Library/Caches/mailnotify/mailnotify-daemon.lock` — remove the file if
+  the process is dead.
+- **macOS: the binary is blocked / does not start.** The binary is not
+  code-signed: when downloaded via a browser, the `com.apple.quarantine`
+  attribute is set — remove it with
+  `xattr -dr com.apple.quarantine <path>/mailnotify` (or System Settings →
+  Privacy & Security → "Open Anyway"). The x86_64 build on Apple Silicon
+  needs Rosetta 2: `softwareupdate --install-rosetta`.
+- **macOS: the daemon does not start / keeps restarting under launchd.**
+  Check: (1) whether `mailnotify onboard` was ever run in a terminal
+  (launchd has no TTY — without `config.toml` the agent falls into a restart
+  loop every 10 seconds); (2) the agent state — `launchctl print
+  gui/$(id -u)/dev.vampiresurviv0r.mailnotify`; (3) a lock-file error
+  mentions the path: on macOS it is
+  `~/Library/Caches/mailnotify/mailnotify-daemon.lock` — remove the file if
+  the process is dead.
 - **Upgrading from 0.1.0.** Do not run the old and new versions at the same
   time on one machine: the new version's lock file is two lines (PID + config
   path), and the old daemon cannot parse it and may treat the lock as stale.
@@ -820,9 +1048,12 @@ log out.
 - **Huge mail.** Message fetching is limited: the preview uses a partial
   fetch; a full fetch happens only if the message fits the budget (otherwise
   the preview is marked as truncated). DoS protection.
-- **Linux builds.** Packages are x86_64-only, built on Ubuntu 24.04
-  (glibc 2.39): on older distributions (glibc < 2.35 — Ubuntu 20.04,
-  Debian 11) they may not start; build from source for those.
+- **Linux/macOS builds.** Linux packages are x86_64-only, built on Ubuntu
+  24.04 (glibc 2.39): on older distributions (glibc < 2.35 — Ubuntu 20.04,
+  Debian 11) they may not start; build from source for those. macOS builds
+  (arm64 + cross-built x86_64) are produced in CI on macos-latest. For Arch
+  Linux — PKGBUILD (`packaging/arch/PKGBUILD`) or build from source (see
+  "Arch Linux and distributions based on it").
 
 ### Project structure
 
@@ -840,6 +1071,8 @@ src/
 config.example.toml — daemon config example
 install-autostart.ps1 — Windows autostart registration
 packaging/linux/mailnotify.service — systemd user-unit for Linux
+packaging/macos/dev.vampiresurviv0r.mailnotify.plist — LaunchAgent for macOS
+packaging/arch/PKGBUILD — Arch Linux package (build from source)
 ```
 
 ### Tests

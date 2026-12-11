@@ -1,7 +1,7 @@
 # Пример конфигурации демона mailnotify (standalone: демон + свой бот).
 # Скопируйте этот файл в config.toml и заполните значения.
 # Файл config.toml содержит токен бота и пароли и не должен попадать в
-# репозиторий (в .gitignore). На Linux держите права 0600: chmod 600 config.toml.
+# репозиторий (в .gitignore). На Linux/macOS держите права 0600: chmod 600 config.toml.
 # Проще всего всё настраивается мастером: `mailnotify onboard`.
 
 [telegram]
@@ -56,9 +56,10 @@ preview_chars = 300
 # (не меньше 1). Фактический цикл переподключений также включает время
 # самой попытки подключения.
 reconnect_delay_secs = 60
-# Файл логов. Относительный путь: на Linux/Unix — от XDG-каталога состояния
-# ($XDG_STATE_HOME/mailnotify, фолбэк ~/.local/state/mailnotify); на Windows —
-# от каталога запуска демона.
+# Файл логов. Относительный путь: на Linux — от XDG-каталога состояния
+# ($XDG_STATE_HOME/mailnotify, фолбэк ~/.local/state/mailnotify); на macOS —
+# от ~/Library/Application Support/mailnotify; на Windows — от каталога
+# запуска демона.
 # ВНИМАНИЕ: лог содержит PII (отправители/темы писем) и не ротируется —
 # защитите файл подходящими правами доступа (см. README, «Ограничения»).
 log_file = "mailnotify.log"

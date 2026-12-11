@@ -1,0 +1,44 @@
+# PKGBUILD для Arch Linux и дистрибутивов на его базе (AUR-стиль, сборка из
+# исходников: source — тег v<pkgver> репозитория на GitHub).
+#
+# При каждом релизе синхронизируйте pkgver с версией в Cargo.toml и тегом
+# v<pkgver>.
+#
+# Установка: запускайте из ЧИСТОГО каталога — makepkg создаёт ./src и ./pkg
+# в текущем каталоге (не в корне репозитория — там свой src/):
+#   mkdir -p ~/mailnotify-build && cd ~/mailnotify-build
+#   makepkg -p <путь-к-репо>/packaging/arch/PKGBUILD -si
+# makedepends (cargo) ставятся автоматически.
+#
+# Альтернатива — готовый tar.gz из GitHub Releases: Arch совместим с ним из
+# коробки (glibc back-compat), нужен только системный openssl:
+#   sudo pacman -S openssl
+
+pkgname=mailnotify
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Open-source "any mail → Telegram bot" connector: an IMAP daemon that watches a mailbox of any provider and pushes notifications via your own Telegram bot'
+url='https://github.com/vampiresurviv0r/mailnotify'
+license=('MIT')
+arch=('x86_64' 'aarch64')
+depends=('openssl' 'gcc-libs')
+makedepends=('cargo')
+source=("git+https://github.com/vampiresurviv0r/mailnotify.git#tag=v${pkgver}")
+# Для локальной сборки из своего репозитория SKIP приемлем. Но git-тег
+# подвижен (force-push/пересоздание): для публикации в AUR или жёсткой модели
+# доверия — запиньте коммит (source=...#commit=<sha>) либо берите архивный
+# tar.gz из Releases с реальными b2-суммами.
+b2sums=('SKIP')
+
+build() {
+  cd "$srcdir/mailnotify"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$srcdir/mailnotify"
+  install -Dm755 target/release/mailnotify "$pkgdir/usr/bin/mailnotify"
+  install -Dm644 packaging/linux/mailnotify.service "$pkgdir/usr/lib/systemd/user/mailnotify.service"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/mailnotify/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/doc/mailnotify/LICENSE"
+}

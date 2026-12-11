@@ -1,7 +1,8 @@
-# Релизы mailnotify для Linux (x86_64):
-# - push тега v* — cargo test + сборка .deb (cargo-deb) и tar.gz,
-#   публикация GitHub Release через gh CLI (токен — github.token, секретов нет);
-# - push в main — быстрая проверка (тесты + сборка).
+# Релизы mailnotify для Linux (x86_64) и macOS (arm64 + x86_64):
+# - push тега v* — cargo test + сборка .deb (cargo-deb, Linux) и tar.gz
+#   (Linux x86_64; macOS arm64 + кросс-сборка x86_64), публикация GitHub
+#   Release через gh CLI (токен — github.token, секретов нет);
+# - push в main — быстрая проверка (тесты + сборка на Linux и macOS).
 # Только стандартные шаги GitHub + gh CLI (на раннере установлен); сторонние
 # marketplace-экшены не используются. PR из форков триггером не является.
 name: release
@@ -17,27 +18,114 @@ permissions:
   contents: read
 
 jobs:
-  # Быстрая проверка после мержа в main.
+  # Быстрая проверка после мержа в main: Linux + macOS.
   check:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    # С запасом для leg'а macos-latest: очередь раннеров может ждать 15+ мин,
+    # плюс холодная сборка зависимостей без кэша.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-      - name: Тесты (Linux)
+      - name: Тесты
         run: cargo test --locked
       - name: Сборка
         run: cargo build --release --locked
 
-  # Релиз по тегу v*: deb + tar.gz + публикация GitHub Release.
+  # macOS-сборки по тегу v*: arm64 (хост-сборка, macos-latest = arm64) и
+  # x86_64 (кросс-таргет через rustup). Артефакты забирает release-джоба
+  # и докладывает в GitHub Release.
+  macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    # С запасом: очередь macos-раннеров может ждать; минуты тарифицируются ×10.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
+      # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
+      # release-джобы.
+      - name: Сверка тега с версией в Cargo.toml
+        run: |
+          cargo_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error file=Cargo.toml::тег $GITHUB_REF_NAME не совпадает с версией Cargo.toml ($cargo_version) — поправьте Cargo.toml или пересоздайте тег"
+            exit 1
+          fi
+
+      # x86_64-таргет; aarch64-apple-darwin уже стоит как хост-таргет.
+      - name: Добавление x86_64-таргета
+        run: rustup target add x86_64-apple-darwin
+
+      # Тесты — только хост-таргет (кросс-таргет покрывается сборками ниже).
+      - name: Тесты
+        run: cargo test --locked
+
+      - name: Сборка (arm64 + x86_64)
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      # tar.gz (переносимый вариант), структура архива — как в README
+      # («Установка на macOS»):
+      #   mailnotify/bin/mailnotify                             — бинарь
+      #   mailnotify/share/doc/mailnotify/README.md             — документация
+      #   mailnotify/share/doc/mailnotify/LICENSE               — лицензия
+      #   mailnotify/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist — LaunchAgent
+      - name: Сборка tar.gz (arm64, x86_64)
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          staging="mailnotify"
+          # arm64 (хост-сборка):
+          rm -rf "$staging" "mailnotify_${version}_macos-arm64.tar.gz"
+          mkdir -p "$staging/bin" "$staging/share/doc/mailnotify" "$staging/Library/LaunchAgents"
+          cp target/release/mailnotify "$staging/bin/mailnotify"
+          cp README.md LICENSE "$staging/share/doc/mailnotify/"
+          cp packaging/macos/dev.vampiresurviv0r.mailnotify.plist "$staging/Library/LaunchAgents/"
+          tar -czf "mailnotify_${version}_macos-arm64.tar.gz" "$staging"
+          rm -rf "$staging"
+          # x86_64 (кросс-таргет):
+          rm -rf "$staging" "mailnotify_${version}_macos-x86_64.tar.gz"
+          mkdir -p "$staging/bin" "$staging/share/doc/mailnotify" "$staging/Library/LaunchAgents"
+          cp target/x86_64-apple-darwin/release/mailnotify "$staging/bin/mailnotify"
+          cp README.md LICENSE "$staging/share/doc/mailnotify/"
+          cp packaging/macos/dev.vampiresurviv0r.mailnotify.plist "$staging/Library/LaunchAgents/"
+          tar -czf "mailnotify_${version}_macos-x86_64.tar.gz" "$staging"
+          rm -rf "$staging"
+
+      - name: Загрузка артефактов
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-tar-gz
+          path: mailnotify_*_macos-*.tar.gz
+          if-no-files-found: error
+
+  # Релиз по тегу v*: deb + tar.gz (Linux, macOS) + публикация GitHub Release.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      # macOS tar.gz из джобы macos (файлы — в корень workspace, под glob
+      # в массиве assets ниже).
+      - name: Загрузка macOS-артефактов
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-tar-gz
 
       # Ранний fail: тег v0.2.0 при версии Cargo.toml 0.1.0 дал бы .deb с
       # неверной версией и рассинхрон релиза (reviewer D).
@@ -56,7 +144,7 @@ jobs:
       - name: Сборка
         run: cargo build --release --locked
 
-      # Пин версии — воспроизводимость сборок deb (актуально на момент 0.2.0).
+      # Пин версии cargo-deb — воспроизводимость сборок deb.
       - name: Установка cargo-deb
         run: cargo install cargo-deb --locked --version 3.8.0
 
@@ -87,25 +175,45 @@ jobs:
       - name: Черновик notes релиза
         run: |
           cat > release-notes.md <<'EOF'
-          mailnotify — коннектор «любая почта → Telegram-бот». Пакеты для Linux (x86_64).
+          mailnotify — коннектор «любая почта → Telegram-бот». Пакеты: Linux (x86_64), macOS (arm64 + x86_64).
 
           **RU**
           - `.deb` (Ubuntu 22.04+/Debian 12+): `sudo apt install ./mailnotify_<версия>_amd64.deb`.
             Runtime-зависимость — системный OpenSSL (`libssl3`).
-          - `tar.gz` — переносимый вариант: бинарь, документация, systemd user-unit.
-          - Сначала один раз запустите `mailnotify onboard` в терминале, затем автозапуск:
+          - Linux `tar.gz` — переносимый вариант: бинарь, документация, systemd user-unit.
+          - macOS `tar.gz` (arm64 и x86_64): бинарь, документация, LaunchAgent plist.
+            Сначала один раз запустите `mailnotify onboard` в терминале (у launchd нет TTY),
+            затем поставьте plist в `~/Library/LaunchAgents/` и поднимите агента:
+            `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist`
+            (остановка — `launchctl bootout gui/$(id -u)/dev.vampiresurviv0r.mailnotify`;
+            пути — `~/Library/Application Support/mailnotify/`).
+          - Arch Linux и дистрибутивы на его базе: пакет из исходников через
+            `packaging/arch/PKGBUILD` (`makepkg -p packaging/arch/PKGBUILD -si` —
+            из чистого каталога); `tar.gz` тоже работает (нужен системный `openssl`).
+          - Linux-автозапуск: сначала один раз `mailnotify onboard` в терминале, затем
             `systemctl --user enable --now mailnotify` (для работы без сессии —
             `sudo loginctl enable-linger` для вашего пользователя).
           - Конфиг/state/лог — XDG-каталоги: `~/.config/mailnotify/`,
-            `~/.local/state/mailnotify/`. Подробности — README.md в составе пакетов.
+            `~/.local/state/mailnotify/` (macOS — `~/Library/Application Support/mailnotify/`).
+            Подробности — README.md в составе пакетов.
 
           **EN**
-          - `.deb` (Ubuntu 22.04+/Debian 12+) and a portable `tar.gz`
+          - `.deb` (Ubuntu 22.04+/Debian 12+) and a portable Linux `tar.gz`
             (binary + docs + systemd user-unit); system OpenSSL (`libssl3`) required.
-          - Run `mailnotify onboard` once in a terminal, then enable autostart:
+          - macOS `tar.gz` (arm64 and x86_64): binary + docs + LaunchAgent plist.
+            Run `mailnotify onboard` once in a terminal (launchd has no TTY), then
+            install the plist to `~/Library/LaunchAgents/` and load the agent:
+            `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.vampiresurviv0r.mailnotify.plist`
+            (stop — `launchctl bootout gui/$(id -u)/dev.vampiresurviv0r.mailnotify`;
+            paths — `~/Library/Application Support/mailnotify/`).
+          - Arch Linux and derivatives: build from source with
+            `packaging/arch/PKGBUILD` (`makepkg -p packaging/arch/PKGBUILD -si`,
+            from a clean directory); the `tar.gz` works too (system `openssl` required).
+          - Linux autostart: run `mailnotify onboard` once in a terminal, then
             `systemctl --user enable --now mailnotify` (add `loginctl enable-linger`
             to run without an active session).
-          - XDG paths for config/state/log; see README.md in the assets.
+          - XDG paths for config/state/log (macOS — `~/Library/Application Support/mailnotify/`);
+            see README.md in the assets.
           EOF
 
       # Идемпотентно: повторный прогон workflow на том же теге не падает
@@ -118,6 +226,7 @@ jobs:
           assets=(
             target/debian/mailnotify_"${version}"_*.deb
             mailnotify_"${version}"_linux-x86_64.tar.gz
+            mailnotify_"${version}"_macos-*.tar.gz
           )
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
