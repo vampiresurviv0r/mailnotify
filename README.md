@@ -514,6 +514,17 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` или удалите plist (см.
 - **Firewall/прокси.** Демону нужен исходящий доступ к IMAP-серверу (порт
   993) и к Telegram Bot API (HTTPS, порт 443). Прокси для IMAP не
   поддерживается — при блокировке откройте прямой доступ.
+- **Telegram заблокирован в вашей стране.** Если `api.telegram.org`
+  недоступен из вашей сети (например, Telegram заблокирован в России),
+  уведомления до бота не дойдут: демон сделает до 3 попыток с паузами,
+  запишет ошибку в лог и пойдёт дальше. Письмо останется непрочитанным на
+  сервере (в почтовом клиенте оно будет видно), но повторно уведомление о
+  нём не придёт — прогресс чтения уже сдвинут. Обходной путь: запустите
+  демон через локальный прокси — задайте переменную окружения `HTTPS_PROXY`
+  (например, `http://127.0.0.1:порт` вашего VPN-клиента) и перезапустите
+  демон; HTTP-клиент Telegram уважает эту переменную. Для IMAP прокси не
+  поддерживается (почта обычно не блокируется). Учтите: при прокси трафик
+  до Telegram пойдёт через прокси-клиент.
 - **Токен утёк.** BotFather → `/revoke`, затем обновите `bot_token` в
   `config.toml` и перезапустите демон.
 
@@ -1123,6 +1134,17 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove the plist (see
 - **Firewall/proxy.** The daemon needs outbound access to the IMAP server
   (port 993) and to the Telegram Bot API (HTTPS, port 443). Proxies are not
   supported for IMAP — if it is blocked, allow direct access.
+- **Telegram is blocked in your country.** If `api.telegram.org` is
+  unreachable from your network (e.g. Telegram is blocked in Russia),
+  notifications will not reach the bot: the daemon retries up to 3 times
+  with pauses, logs the error and moves on. The mail stays unread on the
+  server (visible in your mail client), but it will not be re-notified —
+  the read progress has already advanced. Workaround: run the daemon
+  through a local proxy — set the `HTTPS_PROXY` environment variable
+  (e.g. `http://127.0.0.1:port` of your VPN client) and restart the daemon;
+  the Telegram HTTP client honours it. Proxies are not supported for IMAP
+  (mail is usually not blocked). Note: with a proxy, Telegram traffic goes
+  through your proxy client.
 - **The token leaked.** BotFather → `/revoke`, then update `bot_token` in
   `config.toml` and restart the daemon.
 
