@@ -1,6 +1,6 @@
 [package]
 name = "mailnotify"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 # MSRV: максимум rust-version закреплённых зависимостей (darling 0.24/icu_* 2.4/
 # encoding_rs 0.8.44 — 1.88; tokio 1.54 и mailparse/html2text — 1.85;
@@ -37,7 +37,7 @@ copyright = "2026, vampire survivor <vampiresurviv0r@users.noreply.github.com>"
 depends = "libssl3 | libssl3t64"
 section = "mail"
 priority = "optional"
-# Дефолтная revision у cargo-deb — «1» (файл стал бы mailnotify_0.4.0-1_amd64.deb);
+# Дефолтная revision у cargo-deb — «1» (файл стал бы mailnotify_0.5.0-1_amd64.deb);
 # пустая строка пропускает revision → имя совпадает с README и glob'ом в CI
 # (см. manifest_version_string в исходниках cargo-deb: Some("") — без дефиса).
 revision = ""
@@ -49,12 +49,14 @@ extended-description = """\
 (whitelist/blacklist), наблюдение за папками. Конфиг/state/лог — XDG-каталоги \
 (~/.config/mailnotify, ~/.local/state/mailnotify); автозапуск — systemd \
 user-unit; macOS — нативные каталоги ~/Library и LaunchAgent; BSD \
-(FreeBSD/OpenBSD/NetBSD) — поддержка на уровне исходников. \
+(FreeBSD/OpenBSD/NetBSD) — поддержка на уровне исходников. Готовые бинарники \
+(включая Linux aarch64 и Windows arm64) — в GitHub Releases. \
 EN: IMAP-to-Telegram daemon — watches any provider's IMAP mailbox \
 and pushes notifications to your own Telegram bot; sender filter, folder \
 monitoring; XDG config/state/log paths (macOS — native ~/Library paths); \
 systemd user-unit / LaunchAgent for autostart; BSD (FreeBSD/OpenBSD/NetBSD) — \
-source-level support."""
+source-level support; prebuilt binaries (incl. Linux aarch64 and Windows \
+arm64) — in GitHub Releases."""
 assets = [
     ["target/release/mailnotify", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/mailnotify/README.md", "644"],

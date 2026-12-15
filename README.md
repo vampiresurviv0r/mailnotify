@@ -128,22 +128,35 @@ state-файл и логи при установке и удалении НЕ т
 > показать «Система защитила ваш ПК… Неизвестный издатель» — нажмите
 > «Подробнее» → «Выполнить в любом случае».
 
+> **Windows on ARM.** Инсталлятор — x64: на ARM Windows он работает через
+> эмуляцию Prism. Для нативной работы скачайте из GitHub Releases архив
+> `mailnotify_<версия>_windows-arm64.zip` (бинарь + документация +
+> install-autostart.ps1): распакуйте в любой каталог и запустите
+> `mailnotify.exe` — при первом запуске (если `config.toml` ещё нет рядом
+> с исполняемым файлом) откроется мастер настройки. Автозапуск настраивается
+> скриптом `install-autostart.ps1` из архива (см. «Автозапуск»).
+
 #### Установка на Linux (.deb / tar.gz)
 
 Готовые пакеты — в GitHub Releases:
-https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64).
+https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64 + arm64).
 
-> **Минимальная система:** Ubuntu 22.04+ / Debian 12+ (glibc ≥ 2.35), x86_64.
+> **Минимальная система:** Ubuntu 22.04+ / Debian 12+ (glibc ≥ 2.35), x86_64/arm64.
 > Пакеты собираются на раннере Ubuntu 24.04 (glibc 2.39): на более старых
 > дистрибутивах бинарь может не запуститься (`GLIBC_2.xx not found`) — для них
 > собирайте из исходников. Демону нужен системный OpenSSL (`libssl3`; на
 > Ubuntu 24.04 пакет называется `libssl3t64`) — `.deb` ставит его как
 > зависимость, для `tar.gz` поставьте сами: `sudo apt install libssl3`.
 
+Есть пакеты и для arm64 (aarch64 — Raspberry Pi, ARM-серверы и т.п.): `.deb`
+(`mailnotify_<версия>_arm64.deb`) и `tar.gz`
+(`mailnotify_<версия>_linux-arm64.tar.gz`); требования те же, что у x86_64:
+Ubuntu 22.04+/Debian 12+ arm64, системный OpenSSL (`libssl3`).
+
 **.deb** (рекомендуется):
 
 ```
-sudo apt install ./mailnotify_0.4.0_amd64.deb
+sudo apt install ./mailnotify_0.5.0_amd64.deb
 ```
 
 Пакет ставит `/usr/bin/mailnotify`, systemd user-unit
@@ -156,7 +169,7 @@ sudo apt install ./mailnotify_0.4.0_amd64.deb
 `lib/systemd/user/mailnotify.service`:
 
 ```
-tar -xzf mailnotify_0.4.0_linux-x86_64.tar.gz
+tar -xzf mailnotify_0.5.0_linux-x86_64.tar.gz
 # бинарь — в каталог из PATH (например ~/.local/bin):
 install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
 # (или системно: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
@@ -202,7 +215,7 @@ https://github.com/vampiresurviv0r/mailnotify/releases/latest. Архитект�
 
 ```
 # распакуйте tar.gz своей архитектуры (например arm64):
-tar -xzf mailnotify_0.4.0_macos-arm64.tar.gz
+tar -xzf mailnotify_0.5.0_macos-arm64.tar.gz
 # бинарь — в каталог из PATH (на Apple Silicon запись в /usr/local/bin
 # обычно требует sudo):
 sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify
@@ -339,7 +352,8 @@ cargo build --release
 > **Windows без MSVC.** Используется toolchain `x86_64-pc-windows-gnu`
 > (rustup override). TLS-стек: `rustls` (через `reqwest`) и `schannel`
 > (через `native-tls` у криейта `imap`) — оба собираются под GNU без MSVC
-> Build Tools.
+> Build Tools. На Windows on ARM нативный таргет — `aarch64-pc-windows-msvc`
+> (нужен MSVC Build Tools); gnu-таргет — только для x86_64.
 
 #### Мастер настройки (TUI)
 
@@ -577,14 +591,17 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` или удалите plist (см.
 - **Огромные письма.** Фетч письма ограничен: превью берётся частичным
   фетчем; полный фетч — только если письмо укладывается в бюджет
   (иначе превью помечается как обрезанное). Защита от DoS.
-- **Сборки для Linux/macOS/BSD.** Linux-пакеты — только x86_64, собраны на
-  Ubuntu 24.04 (glibc 2.39): на старых дистрибутивах (glibc < 2.35 —
-  Ubuntu 20.04, Debian 11) могут не запуститься; для них — сборка из
-  исходников. macOS-сборки (arm64 + кросс-сборка x86_64) делаются в CI на
-  macos-latest. Для Arch Linux — PKGBUILD (`packaging/arch/PKGBUILD`) или
-  сборка из исходников (см. «Arch Linux и дистрибутивы на его базе»).
-  BSD (FreeBSD/OpenBSD/NetBSD) — только исходники: BSD-раннеров в CI нет,
-  BSD-бинарников в релизе нет (см. «BSD (FreeBSD / OpenBSD / NetBSD)»).
+- **Сборки для Linux/macOS/Windows/BSD.** Linux-пакеты — x86_64 + arm64
+  (aarch64), собраны на Ubuntu 24.04 (glibc 2.39): на старых дистрибутивах
+  (glibc < 2.35 — Ubuntu 20.04, Debian 11) могут не запуститься; для них —
+  сборка из исходников. macOS-сборки (arm64 + кросс-сборка x86_64) делаются
+  в CI на macos-latest. Windows: нативный arm64 — zip-архив в Releases
+  (бинарь + install-autostart.ps1 + документация); x64-инсталлятор тоже
+  в Releases (публикуется вручную мейнтейнером). Для Arch Linux —
+  PKGBUILD (`packaging/arch/PKGBUILD`) или сборка из исходников (см.
+  «Arch Linux и дистрибутивы на его базе»). BSD (FreeBSD/OpenBSD/NetBSD) —
+  только исходники: BSD-раннеров в CI нет, BSD-бинарников в релизе нет
+  (см. «BSD (FreeBSD / OpenBSD / NetBSD)»).
 
 ### Структура проекта
 
@@ -742,12 +759,20 @@ state file and logs are NOT touched during install/uninstall.
 > "Windows protected your PC… Unknown publisher" — click "More info" →
 > "Run anyway".
 
+> **Windows on ARM.** The installer is x64: on ARM Windows it runs via Prism
+> emulation. For native operation, download the archive
+> `mailnotify_<version>_windows-arm64.zip` from GitHub Releases (binary +
+> docs + install-autostart.ps1): extract it anywhere and run
+> `mailnotify.exe` — on the first launch (if there is no `config.toml` next
+> to the executable yet) the setup wizard opens. Autostart is set up with
+> the `install-autostart.ps1` script from the archive (see "Autostart").
+
 #### Install on Linux (.deb / tar.gz)
 
 Ready-made packages are in GitHub Releases:
-https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64).
+https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64 + arm64).
 
-> **Minimum system:** Ubuntu 22.04+ / Debian 12+ (glibc ≥ 2.35), x86_64.
+> **Minimum system:** Ubuntu 22.04+ / Debian 12+ (glibc ≥ 2.35), x86_64/arm64.
 > The packages are built on an Ubuntu 24.04 runner (glibc 2.39): on older
 > distributions the binary may fail to start (`GLIBC_2.xx not found`) — build
 > from source for those. The daemon needs the system OpenSSL (`libssl3`; on
@@ -755,10 +780,15 @@ https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64).
 > as a dependency; for `tar.gz` install it yourself:
 > `sudo apt install libssl3`.
 
+There are also packages for arm64 (aarch64 — Raspberry Pi, ARM servers, etc.):
+`.deb` (`mailnotify_<version>_arm64.deb`) and `tar.gz`
+(`mailnotify_<version>_linux-arm64.tar.gz`); the requirements are the same as
+x86_64: Ubuntu 22.04+/Debian 12+ arm64, system OpenSSL (`libssl3`).
+
 **.deb** (recommended):
 
 ```
-sudo apt install ./mailnotify_0.4.0_amd64.deb
+sudo apt install ./mailnotify_0.5.0_amd64.deb
 ```
 
 The package installs `/usr/bin/mailnotify`, the systemd user-unit
@@ -771,7 +801,7 @@ The package installs `/usr/bin/mailnotify`, the systemd user-unit
 `lib/systemd/user/mailnotify.service`:
 
 ```
-tar -xzf mailnotify_0.4.0_linux-x86_64.tar.gz
+tar -xzf mailnotify_0.5.0_linux-x86_64.tar.gz
 # binary — into a directory in PATH (e.g. ~/.local/bin):
 install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
 # (or system-wide: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
@@ -817,7 +847,7 @@ architecture with `uname -m` (`arm64` — Apple Silicon, `x86_64` — Intel).
 
 ```
 # extract the tar.gz for your architecture (e.g. arm64):
-tar -xzf mailnotify_0.4.0_macos-arm64.tar.gz
+tar -xzf mailnotify_0.5.0_macos-arm64.tar.gz
 # binary — into a directory in PATH (on Apple Silicon writing to
 # /usr/local/bin usually requires sudo):
 sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify
@@ -957,7 +987,8 @@ Binary: `target/release/mailnotify` (`.exe` on Windows).
 > **Windows without MSVC.** Uses the `x86_64-pc-windows-gnu` toolchain (rustup
 > override). TLS stack: `rustls` (via `reqwest`) and `schannel` (via
 > `native-tls` in the `imap` crate) — both build under GNU without MSVC Build
-> Tools.
+> Tools. On Windows on ARM the native target is `aarch64-pc-windows-msvc`
+> (MSVC Build Tools required); the gnu target is x86_64-only.
 
 #### Setup wizard (TUI)
 
@@ -1198,14 +1229,17 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove the plist (see
 - **Huge mail.** Message fetching is limited: the preview uses a partial
   fetch; a full fetch happens only if the message fits the budget (otherwise
   the preview is marked as truncated). DoS protection.
-- **Linux/macOS/BSD builds.** Linux packages are x86_64-only, built on Ubuntu
-  24.04 (glibc 2.39): on older distributions (glibc < 2.35 — Ubuntu 20.04,
-  Debian 11) they may not start; build from source for those. macOS builds
-  (arm64 + cross-built x86_64) are produced in CI on macos-latest. For Arch
-  Linux — PKGBUILD (`packaging/arch/PKGBUILD`) or build from source (see
-  "Arch Linux and distributions based on it"). BSD (FreeBSD/OpenBSD/NetBSD) —
-  source only: there are no BSD runners in CI, so there are no BSD binaries in
-  the release (see "BSD (FreeBSD / OpenBSD / NetBSD)").
+- **Linux/macOS/Windows/BSD builds.** Linux packages — x86_64 + arm64
+  (aarch64), built on Ubuntu 24.04 (glibc 2.39): on older distributions
+  (glibc < 2.35 — Ubuntu 20.04, Debian 11) they may not start; build from
+  source for those. macOS builds (arm64 + cross-built x86_64) are produced
+  in CI on macos-latest. Windows: native arm64 — a zip archive in Releases
+  (binary + install-autostart.ps1 + docs); the x64 installer is also in
+  Releases (published manually by the maintainer). For Arch Linux — PKGBUILD
+  (`packaging/arch/PKGBUILD`) or build from source (see "Arch Linux and
+  distributions based on it"). BSD (FreeBSD/OpenBSD/NetBSD) — source only:
+  there are no BSD runners in CI, so there are no BSD binaries in the
+  release (see "BSD (FreeBSD / OpenBSD / NetBSD)").
 
 ### Project structure
 

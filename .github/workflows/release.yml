@@ -1,7 +1,10 @@
-# Релизы mailnotify для Linux (x86_64) и macOS (arm64 + x86_64):
-# - push тега v* — cargo test + сборка .deb (cargo-deb, Linux) и tar.gz
-#   (Linux x86_64; macOS arm64 + кросс-сборка x86_64), публикация GitHub
-#   Release через gh CLI (токен — github.token, секретов нет);
+# Релизы mailnotify для Linux (x86_64 + arm64), Windows (arm64) и macOS
+# (arm64 + x86_64):
+# - push тега v* — cargo test + сборки: .deb и tar.gz для Linux x86_64
+#   (release-джоба), tar.gz для Linux aarch64 (linux-arm — нативный раннер
+#   ubuntu-24.04-arm), zip для Windows arm64 (windows-arm — нативный раннер
+#   windows-11-arm), tar.gz для macOS (macos: arm64 + кросс-сборка x86_64);
+#   публикация GitHub Release через gh CLI (токен — github.token, секретов нет);
 # - push в main — быстрая проверка (тесты + сборка на Linux и macOS).
 # Только стандартные шаги GitHub + gh CLI (на раннере установлен); сторонние
 # marketplace-экшены не используются. PR из форков триггером не является.
@@ -109,10 +112,136 @@ jobs:
           path: mailnotify_*_macos-*.tar.gz
           if-no-files-found: error
 
-  # Релиз по тегу v*: deb + tar.gz (Linux, macOS) + публикация GitHub Release.
+  # Linux aarch64 по тегу v*: нативная сборка (host == target) на раннере
+  # ubuntu-24.04-arm — бесплатен для публичных репозиториев, Rust/cargo в
+  # образе. Артефакты (.deb arm64 + tar.gz linux-arm64) забирает release-джоба
+  # и докладывает в GitHub Release.
+  linux-arm:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04-arm
+    # С запасом: очередь arm-раннеров может ждать.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
+      # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
+      # release-джобы.
+      - name: Сверка тега с версией в Cargo.toml
+        run: |
+          cargo_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error file=Cargo.toml::тег $GITHUB_REF_NAME не совпадает с версией Cargo.toml ($cargo_version) — поправьте Cargo.toml или пересоздайте тег"
+            exit 1
+          fi
+
+      - name: Тесты
+        run: cargo test --locked
+
+      - name: Сборка
+        run: cargo build --release --locked
+
+      # Пин версии cargo-deb — воспроизводимость сборок deb (как в release-джобе).
+      - name: Установка cargo-deb
+        run: cargo install cargo-deb --locked --version 3.8.0
+
+      # .deb: метаданные — [package.metadata.deb] в Cargo.toml
+      # (target/debian/mailnotify_<версия>_arm64.deb). Копия в корень
+      # workspace — под загрузку артефакта корневыми паттернами: при
+      # паттернах разной глубины upload-artifact@v4 сохраняет относительные
+      # пути, и после загрузки .deb оказался бы в target/debian/.
+      - name: Сборка .deb
+        run: |
+          cargo deb --no-build
+          cp target/debian/mailnotify_*_arm64.deb .
+
+      # tar.gz (переносимый вариант), структура архива — как в release-джобе
+      # для linux-x86_64 (README «Установка на Linux»):
+      #   mailnotify/bin/mailnotify                        — бинарь
+      #   mailnotify/share/doc/mailnotify/README.md        — документация
+      #   mailnotify/share/doc/mailnotify/LICENSE          — лицензия
+      #   mailnotify/lib/systemd/user/mailnotify.service   — systemd user-unit
+      - name: Сборка tar.gz (linux-arm64)
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          staging="mailnotify"
+          rm -rf "$staging" "mailnotify_${version}_linux-arm64.tar.gz"
+          mkdir -p "$staging/bin" "$staging/share/doc/mailnotify" "$staging/lib/systemd/user"
+          cp target/release/mailnotify "$staging/bin/mailnotify"
+          cp README.md LICENSE "$staging/share/doc/mailnotify/"
+          cp packaging/linux/mailnotify.service "$staging/lib/systemd/user/mailnotify.service"
+          tar -czf "mailnotify_${version}_linux-arm64.tar.gz" "$staging"
+          rm -rf "$staging"
+
+      - name: Загрузка артефактов
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64
+          path: |
+            mailnotify_*_linux-arm64.tar.gz
+            mailnotify_*_arm64.deb
+          if-no-files-found: error
+
+  # Windows arm64 по тегу v*: нативная сборка (host == target) на раннере
+  # windows-11-arm — public preview, бесплатен для публичных репозиториев;
+  # в образе уже Rust + MSVC ARM64-тулчейн. x64-инсталлятор на ARM Windows
+  # работает через эмуляцию Prism — здесь собирается нативный arm64-бинарь.
+  # Артефакт (zip) забирает release-джоба и докладывает в GitHub Release.
+  windows-arm:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-11-arm
+    # С запасом: очередь arm-раннеров может ждать.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
+      # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
+      # release-джобы.
+      - name: Сверка тега с версией в Cargo.toml
+        shell: bash
+        run: |
+          cargo_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error file=Cargo.toml::тег $GITHUB_REF_NAME не совпадает с версией Cargo.toml ($cargo_version) — поправьте Cargo.toml или пересоздайте тег"
+            exit 1
+          fi
+
+      # Тесты и сборка нативно на arm64 Windows (дефолтный тулчейн образа —
+      # MSVC aarch64).
+      - name: Тесты
+        run: cargo test --locked
+
+      - name: Сборка
+        run: cargo build --release --locked
+
+      # zip (переносимый вариант): бинарь + документация + скрипт автозапуска
+      # в корень архива.
+      - name: Сборка zip (windows-arm64)
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          Compress-Archive -Path target/release/mailnotify.exe, README.md, LICENSE, install-autostart.ps1 -DestinationPath "mailnotify_${version}_windows-arm64.zip" -Force
+
+      - name: Загрузка артефактов
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-zip
+          path: mailnotify_*_windows-arm64.zip
+          if-no-files-found: error
+
+  # Релиз по тегу v*: deb + tar.gz + zip (Linux x86_64 + arm64, Windows arm64,
+  # macOS) + публикация GitHub Release.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos]
+    needs: [macos, linux-arm, windows-arm]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -126,6 +255,20 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: macos-tar-gz
+
+      # Linux arm64 из джобы linux-arm (.deb arm64 + tar.gz linux-arm64; после
+      # загрузки оба файла — в КОРНЕ workspace, не в target/debian/, под
+      # glob'ом в массиве assets ниже).
+      - name: Загрузка Linux ARM-артефактов
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-arm64
+
+      # Windows arm64 zip из джобы windows-arm.
+      - name: Загрузка Windows ARM-артефактов
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-arm64-zip
 
       # Ранний fail: тег v0.2.0 при версии Cargo.toml 0.1.0 дал бы .deb с
       # неверной версией и рассинхрон релиза (reviewer D).
@@ -175,12 +318,20 @@ jobs:
       - name: Черновик notes релиза
         run: |
           cat > release-notes.md <<'EOF'
-          mailnotify — коннектор «любая почта → Telegram-бот». Пакеты: Linux (x86_64), macOS (arm64 + x86_64); BSD (FreeBSD/OpenBSD/NetBSD) — только исходники.
+          mailnotify — коннектор «любая почта → Telegram-бот». Пакеты: Linux (x86_64 + arm64), Windows (arm64), macOS (arm64 + x86_64); BSD (FreeBSD/OpenBSD/NetBSD) — только исходники.
 
           **RU**
-          - `.deb` (Ubuntu 22.04+/Debian 12+): `sudo apt install ./mailnotify_<версия>_amd64.deb`.
+          - `.deb` (x86_64, Ubuntu 22.04+/Debian 12+): `sudo apt install ./mailnotify_<версия>_amd64.deb`.
             Runtime-зависимость — системный OpenSSL (`libssl3`).
           - Linux `tar.gz` — переносимый вариант: бинарь, документация, systemd user-unit.
+          - Linux arm64 (aarch64 — Raspberry Pi, ARM-серверы и т.п.): `.deb`
+            (`mailnotify_<версия>_arm64.deb`) и `tar.gz`
+            (`mailnotify_<версия>_linux-arm64.tar.gz`); требования те же, что
+            у x86_64: Ubuntu 22.04+/Debian 12+ arm64, системный OpenSSL
+            (`libssl3`).
+          - Windows on ARM: нативная сборка arm64 — `mailnotify_<версия>_windows-arm64.zip`
+            (бинарь + install-autostart.ps1 + документация); x64-инсталлятор
+            тоже работает через эмуляцию Prism.
           - macOS `tar.gz` (arm64 и x86_64): бинарь, документация, LaunchAgent plist.
             Сначала один раз запустите `mailnotify onboard` в терминале (у launchd нет TTY),
             затем поставьте plist в `~/Library/LaunchAgents/` и поднимите агента:
@@ -202,8 +353,16 @@ jobs:
             Подробности — README.md в составе пакетов.
 
           **EN**
-          - `.deb` (Ubuntu 22.04+/Debian 12+) and a portable Linux `tar.gz`
+          - `.deb` (x86_64, Ubuntu 22.04+/Debian 12+) and a portable Linux `tar.gz`
             (binary + docs + systemd user-unit); system OpenSSL (`libssl3`) required.
+          - Linux arm64 (aarch64 — Raspberry Pi, ARM servers, etc.): `.deb`
+            (`mailnotify_<version>_arm64.deb`) and `tar.gz`
+            (`mailnotify_<version>_linux-arm64.tar.gz`); the requirements are
+            the same as x86_64: Ubuntu 22.04+/Debian 12+ arm64, system OpenSSL
+            (`libssl3`).
+          - Windows on ARM: native arm64 build — `mailnotify_<version>_windows-arm64.zip`
+            (binary + install-autostart.ps1 + docs); the x64 installer also
+            runs via Prism emulation.
           - macOS `tar.gz` (arm64 and x86_64): binary + docs + LaunchAgent plist.
             Run `mailnotify onboard` once in a terminal (launchd has no TTY), then
             install the plist to `~/Library/LaunchAgents/` and load the agent:
@@ -225,7 +384,8 @@ jobs:
           EOF
 
       # Идемпотентно: повторный прогон workflow на том же теге не падает
-      # (существующий релиз — просто докладываем assets с --clobber).
+      # (существующий релиз — обновляем notes и докладываем assets
+      # с --clobber).
       - name: Публикация GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -234,9 +394,13 @@ jobs:
           assets=(
             target/debian/mailnotify_"${version}"_*.deb
             mailnotify_"${version}"_linux-x86_64.tar.gz
+            mailnotify_"${version}"_linux-arm64.tar.gz
+            mailnotify_"${version}"_arm64.deb
             mailnotify_"${version}"_macos-*.tar.gz
+            mailnotify_"${version}"_windows-arm64.zip
           )
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
