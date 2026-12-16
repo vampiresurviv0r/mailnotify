@@ -1,0 +1,56 @@
+#
+# Пример файла сервиса dinit для демона mailnotify — dinit (Chimera Linux,
+# Artix, antiX, eweOS; dinit-пакеты есть и в других дистрибутивах).
+#
+# КУДА КОПИРОВАТЬ: /etc/dinit.d/mailnotify (системный экземпляр dinit;
+#                  пользовательский экземпляр читает $HOME/.config/dinit.d —
+#                  dinit-service(5)).
+# Управление:      dinitctl start|stop|status mailnotify (dinitctl(8);
+#                  start также помечает сервис активным, stop — снимает
+#                  активацию и останавливает, если нет активных зависимых;
+#                  список всех сервисов — dinitctl list).
+# Автозапуск:      зависимость от загрузочной цепочки дистрибутива (сервис
+#                  "boot"/аналог) либо dinitctl enable (@meta enable-via —
+#                  dinit-service(5), "META-COMMANDS").
+#
+# Демон работает в переднем плане (type = process) и корректно обрабатывает
+# SIGTERM (term-signal по умолчанию — TERM; dinit-service(5)). Перезапуск
+# при остановке включён по умолчанию (restart) — для демона это штатное
+# поведение dinit, трогать не нужно.
+#
+# ВНИМАНИЕ: `mailnotify onboard` запускать ОДИН РАЗ вручную от пользователя
+# run-as до старта сервиса (мастеру нужен TTY).
+#
+# TODO (запасной вариант): если версия dinit старая и без load-options
+# export-passwd-vars — задайте HOME явно через env-file = <файл> или обёртку
+# в command (command = su - mailnotify -c /usr/local/bin/mailnotify).
+
+type = process
+# Путь к бинарю поправьте под свой путь установки:
+command = /usr/local/bin/mailnotify
+
+# --- поправить под себя ---
+# Пользователь-владелец конфига (имя из passwd). dinit сам uid/gid из
+# passwd-записи ставит (setregid/initgroups + setreuid — run-child-proc.cc),
+# но HOME НЕ выставляет. load-options: export-passwd-vars экспортирует
+# USER/LOGNAME/HOME/SHELL/UID/GID из passwd-записи run-as-пользователя
+# (load-service.cc: fill_environment_userinfo(run_as_uid, ...);
+# dinit-service(5), "load-options") — без него демон взял бы HOME=root и
+# искал конфиг в /root. С export-passwd-vars XDG-фолбэки демона от HOME
+# находят config/state/лог в каталогах пользователя.
+run-as = mailnotify
+load-options: export-passwd-vars
+
+# Лог: основной файл демон пишет сам (~/.local/state/mailnotify/);
+# stdout/stderr можно продублировать в файл (dinit-service(5), logfile):
+# logfile = /var/log/mailnotify.log
+# logfile-uid = mailnotify	# владелец (по умолчанию — пользователь dinit, root)
+# logfile-permissions = 640
+
+# Зависимости: имя сетевого сервиса зависит от дистрибутива (смотрите его
+# /etc/dinit.d; пример из README dinit для sshd — waits-for: syslogd +
+# depends-on: loginready). Раскомментируйте при необходимости:
+# depends-on: network
+#
+# Примечание: свойства "starts-on" в dinit нет — порядок запуска задаётся
+# depends-on:/depends-ms:/waits-for:/after:/before: (dinit-service(5)).

@@ -187,7 +187,8 @@ systemctl --user daemon-reload
 
 > **Без systemd.** На дистрибутивах без systemd (Devuan, Alpine, WSL без
 > подсистемы systemd) `.deb` ставится, но user-unit — мёртвый груз:
-> запускайте демон вручную или настраивайте автозапуск средствами вашего init.
+> запускайте демон вручную или настраивайте автозапуск средствами вашего
+> init (openrc/runit/dinit — см. «Другие init-системы и дистрибутивы»).
 
 После установки один раз запустите мастер настройки в терминале
 (`mailnotify onboard` — см. «Мастер настройки»), затем настройте автозапуск
@@ -338,6 +339,75 @@ SIGTERM, `ps -p <pid>` для проверки PID) — отдельные BSD-�
 > нет BSD-раннеров) — если что-то не так, заведите issue:
 > https://github.com/vampiresurviv0r/mailnotify/issues. DragonFly BSD —
 > вероятно работает (наследие FreeBSD), но не тестировалось.
+
+#### Другие init-системы и дистрибутивы (openrc, runit, dinit, Alpine, Gentoo, Void)
+
+Демон работает в переднем плане (сам не демонизируется) — подходит любому
+супервизору: openrc (Alpine/Gentoo/Artix), runit (Void/Alpine/Artix), dinit
+(Chimera Linux/Artix/antiX). Конфиг/state/лог — per-user (XDG:
+`~/.config/mailnotify/config.toml`, `~/.local/state/mailnotify/`): во всех
+примерах пользователь сервиса — плейсхолдер (`mailnotify`); правьте переменные
+в начале файлов (`command_user`/`user`/`run-as` и пути к бинарю). Рантайм-
+зависимость — системный OpenSSL (Linux: imap → native-tls → openssl-sys).
+`mailnotify onboard` запускается ОДИН РАЗ вручную от имени пользователя-
+владельца сервиса (мастеру нужен TTY — у супервизоров его нет). Скрипты в
+репозитории хранятся без execute-бита (Windows) — после копирования сделайте
+`chmod 755`.
+
+1. **openrc** (Alpine/Gentoo/Artix): `packaging/openrc/mailnotify` →
+   `/etc/init.d/mailnotify`, правка `command_user` (пользователь) и `command`
+   (путь к бинарю), включение: `rc-update add mailnotify default`; управление:
+   `rc-service mailnotify start|stop|status`. openrc гоняет сервисы от root —
+   `command_user` сбрасывает демона на пользователя, а start-stop-daemon
+   (реализация openrc) выставляет HOME из passwd-записи пользователя
+   (start-stop-daemon.openrc(8)). Лог демон пишет сам в
+   `~/.local/state/mailnotify/`.
+2. **runit** (Void/Alpine/Artix): создайте каталог `/etc/sv/mailnotify`,
+   скопируйте `packaging/runit/run` → `/etc/sv/mailnotify/run` и
+   `packaging/runit/log/run` → `/etc/sv/mailnotify/log/run` (+ `chmod 755`),
+   правка `user`/`home`/`bin` в начале `run`. Включение (Void): `ln -s
+   /etc/sv/mailnotify /var/service/`; управление: `sv up|down|restart|status
+   mailnotify`. `chpst -u` меняет только uid/gid (chpst(8)) — HOME/XDG_* в
+   `run` задаются явно. Каталог логов создайте заранее: `install -d -m 700
+   -o root -g root /var/log/mailnotify` — в логах ПДн (темы/отправители
+   писем), каталог не должен читаться другими пользователями. Логи —
+   `svlogd -tt` в `/var/log/mailnotify` с автоматической ротацией
+   (параметры — файл `config` в каталоге логов, svlogd(8)).
+3. **dinit** (Chimera Linux/Artix/antiX): `packaging/dinit/mailnotify` →
+   `/etc/dinit.d/mailnotify`, правка `run-as` (пользователь) и `command`.
+   Управление: `dinitctl start|stop|status mailnotify` (список всех
+   сервисов — `dinitctl list`); автозапуск при
+   загрузке — зависимость от загрузочной цепочки дистрибутива или
+   `dinitctl enable`. `run-as` сам по себе HOME не выставляет — в файле есть
+   `load-options: export-passwd-vars` (HOME/USER из passwd-записи
+   пользователя).
+4. **Void Linux** (xbps-src): скелет шаблона `packaging/void/template` —
+   скопируйте в `srcpkgs/mailnotify/template` дерева void-packages, сборка:
+   `./xbps-src pkg mailnotify`. Пакет ставит бинарь + сервисный каталог
+   runit (`/etc/sv/mailnotify`). В шаблоне — TODO-комментарии: checksum
+   (sha256 tar.gz) и maintainer (void-packages не принимает адреса
+   users.noreply.github.com).
+5. **Alpine Linux**: сборка из исходников через `packaging/alpine/APKBUILD`
+   (abuild: `abuild checksum` заполнит суммы, затем `abuild deps` и
+   `abuild` — шаги в шапке файла); пакет кладёт openrc-скрипт в
+   `/etc/init.d/mailnotify` (включите `rc-update add mailnotify default`).
+   **ВАЖНО:** готовые tar.gz из Releases — glibc-сборки (ubuntu-24.04,
+   glibc ≥ 2.35) — на Alpine (musl) НАТИВНО НЕ РАБОТАЮТ; musl-бинарников в
+   релизах пока нет — только сборка из исходников.
+6. **Gentoo**: скелет ebuild `packaging/gentoo/mailnotify-0.5.0.ebuild` —
+   файл кладётся в свой overlay (пример категории — app-misc), затем
+   `emerge app-misc/mailnotify`. Требования: dev-lang/rust ≥ 1.88 (MSRV
+   проекта; rust в Gentoo слотуется по версии), системный OpenSSL. Init —
+   openrc-скрипт (`/etc/init.d/mailnotify` + `rc-update add`); на профилях с
+   systemd демон запускается user-unit'ом из секции «Автозапуск»
+   (`packaging/linux/mailnotify.service`). В ebuild — TODO: сеть/песочница
+   Portage для cargo (network-sandbox/vendoring — на решение мейнтейнера) и
+   стабилизация KEYWORDS.
+
+> **Тестирование.** Это скелеты/примеры на уровне исходников: на реальных
+> системах не проверялись (в CI нет раннеров Alpine/Void/Gentoo) — если
+> что-то не так, заведите issue:
+> https://github.com/vampiresurviv0r/mailnotify/issues.
 
 #### Сборка из исходников
 
@@ -622,6 +692,12 @@ packaging/linux/mailnotify.service — systemd user-unit для Linux
 packaging/macos/dev.vampiresurviv0r.mailnotify.plist — LaunchAgent для macOS
 packaging/arch/PKGBUILD — пакет для Arch Linux (сборка из исходников)
 packaging/bsd/ — BSD: пример rc.d-скрипта + скелетоны портов (FreeBSD/OpenBSD/NetBSD)
+packaging/openrc/mailnotify — пример openrc-скрипта (Alpine/Gentoo/Artix)
+packaging/runit/ — runit-скрипты сервиса (run + log/run; Void/Alpine/Artix)
+packaging/dinit/mailnotify — файл сервиса dinit
+packaging/void/template — скелет xbps-src-шаблона (Void Linux)
+packaging/alpine/APKBUILD — скелет APKBUILD (Alpine, сборка из исходников)
+packaging/gentoo/mailnotify-0.5.0.ebuild — скелет ebuild (Gentoo, overlay)
 ```
 
 ### Тесты
@@ -820,7 +896,8 @@ systemctl --user daemon-reload
 > **Without systemd.** On distributions without systemd (Devuan, Alpine, WSL
 > without the systemd subsystem) the `.deb` installs fine, but the user-unit
 > is dead weight — run the daemon manually or set up autostart with your
-> init system.
+> init system (openrc/runit/dinit — see "Other init systems and
+> distributions").
 
 After installing, run the setup wizard once in a terminal (`mailnotify
 onboard` — see "Setup wizard"), then set up autostart (see "Autostart").
@@ -973,6 +1050,78 @@ the comments in the files.
 > no BSD runners in CI) — if something is off, open an issue:
 > https://github.com/vampiresurviv0r/mailnotify/issues. DragonFly BSD —
 > likely works (FreeBSD heritage), but was not tested.
+
+#### Other init systems and distributions (openrc, runit, dinit, Alpine, Gentoo, Void)
+
+The daemon runs in the foreground (it does not daemonize itself) — it suits
+any supervisor: openrc (Alpine/Gentoo/Artix), runit (Void/Alpine/Artix),
+dinit (Chimera Linux/Artix/antiX). Config/state/log are per-user (XDG:
+`~/.config/mailnotify/config.toml`, `~/.local/state/mailnotify/`): in all
+examples the service user is a placeholder (`mailnotify`); edit the variables
+at the top of the files (`command_user`/`user`/`run-as` and the binary
+paths). Runtime dependency — the system OpenSSL (Linux: imap → native-tls →
+openssl-sys). `mailnotify onboard` is run ONCE manually as the service-owner
+user (the wizard needs a TTY — supervisors do not have one). The scripts in
+the repository are stored without the execute bit (Windows) — after copying
+run `chmod 755`.
+
+1. **openrc** (Alpine/Gentoo/Artix): `packaging/openrc/mailnotify` →
+   `/etc/init.d/mailnotify`, edit `command_user` (user) and `command`
+   (binary path), enable: `rc-update add mailnotify default`; control:
+   `rc-service mailnotify start|stop|status`. openrc runs services as root —
+   `command_user` drops the daemon to the user, and start-stop-daemon (the
+   openrc implementation) sets HOME from the user's passwd entry
+   (start-stop-daemon.openrc(8)). The daemon writes its own log to
+   `~/.local/state/mailnotify/`.
+2. **runit** (Void/Alpine/Artix): create the `/etc/sv/mailnotify` directory,
+   copy `packaging/runit/run` → `/etc/sv/mailnotify/run` and
+   `packaging/runit/log/run` → `/etc/sv/mailnotify/log/run` (+ `chmod 755`),
+   edit `user`/`home`/`bin` at the top of `run`. Enable (Void): `ln -s
+   /etc/sv/mailnotify /var/service/`; control: `sv up|down|restart|status
+   mailnotify`. `chpst -u` changes only uid/gid (chpst(8)) — HOME/XDG_* are
+   set explicitly in `run`. Create the log directory upfront: `install -d
+   -m 700 -o root -g root /var/log/mailnotify` — the logs contain PII
+   (mail subjects/senders), the directory must not be readable by other
+   users. Logs — `svlogd -tt` into `/var/log/mailnotify` with automatic
+   rotation (parameters — the `config` file in the log directory,
+   svlogd(8)).
+3. **dinit** (Chimera Linux/Artix/antiX): `packaging/dinit/mailnotify` →
+   `/etc/dinit.d/mailnotify`, edit `run-as` (user) and `command`. Control:
+   `dinitctl start|stop|status mailnotify` (list all services —
+   `dinitctl list`); autostart at boot — a
+   dependency on the distribution's boot chain or `dinitctl enable`.
+   `run-as` does not set HOME by itself — the file has
+   `load-options: export-passwd-vars` (HOME/USER from the user's passwd
+   entry).
+4. **Void Linux** (xbps-src): the template skeleton `packaging/void/template`
+   — copy it into `srcpkgs/mailnotify/template` of the void-packages tree,
+   build: `./xbps-src pkg mailnotify`. The package installs the binary + the
+   runit service directory (`/etc/sv/mailnotify`). The template has
+   TODO-comments: checksum (sha256 of the tar.gz) and maintainer
+   (void-packages does not accept users.noreply.github.com addresses).
+5. **Alpine Linux**: build from source via `packaging/alpine/APKBUILD`
+   (abuild: `abuild checksum` fills the sums, then `abuild deps` and
+   `abuild` — steps in the file header); the package puts the openrc
+   script into `/etc/init.d/mailnotify` (enable with `rc-update add
+   mailnotify default`). **IMPORTANT:** the ready tar.gz from Releases are
+   glibc builds (ubuntu-24.04, glibc ≥ 2.35) — they do NOT work natively on
+   Alpine (musl); there are no musl binaries in the releases yet — only
+   building from source.
+6. **Gentoo**: the ebuild skeleton `packaging/gentoo/mailnotify-0.5.0.ebuild`
+   — the file goes into your own overlay (example category — app-misc), then
+   `emerge app-misc/mailnotify`. Requirements: dev-lang/rust ≥ 1.88 (the
+   project's MSRV; rust in Gentoo is slotted by version), the system
+   OpenSSL. Init — the openrc script (`/etc/init.d/mailnotify` +
+   `rc-update add`); on systemd profiles the daemon is started by the
+   user-unit from the "Autostart" section
+   (`packaging/linux/mailnotify.service`). The ebuild has TODOs: Portage
+   sandbox/network for cargo (network-sandbox/vendoring — the maintainer's
+   decision) and KEYWORDS stabilization.
+
+> **Testing.** These are skeletons/examples at the source level: they were
+> not verified on real systems (there are no Alpine/Void/Gentoo runners in
+> CI) — if something is off, open an issue:
+> https://github.com/vampiresurviv0r/mailnotify/issues.
 
 #### Build from source
 
@@ -1260,6 +1409,12 @@ packaging/linux/mailnotify.service — systemd user-unit for Linux
 packaging/macos/dev.vampiresurviv0r.mailnotify.plist — LaunchAgent for macOS
 packaging/arch/PKGBUILD — Arch Linux package (build from source)
 packaging/bsd/ — BSD: example rc.d script + port skeletons (FreeBSD/OpenBSD/NetBSD)
+packaging/openrc/mailnotify — example openrc script (Alpine/Gentoo/Artix)
+packaging/runit/ — runit service scripts (run + log/run; Void/Alpine/Artix)
+packaging/dinit/mailnotify — dinit service file
+packaging/void/template — xbps-src template skeleton (Void Linux)
+packaging/alpine/APKBUILD — APKBUILD skeleton (Alpine, build from source)
+packaging/gentoo/mailnotify-0.5.0.ebuild — ebuild skeleton (Gentoo, overlay)
 ```
 
 ### Tests

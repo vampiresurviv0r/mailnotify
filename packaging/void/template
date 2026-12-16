@@ -1,0 +1,72 @@
+# Template file for 'mailnotify' — скелет xbps-src-шаблона Void Linux
+# (runit — init-система Void по умолчанию).
+#
+# КУДА КОПИРОВАТЬ: srcpkgs/mailnotify/template в дереве void-packages.
+# Сборка:          ./xbps-src pkg mailnotify (бинарный пакет появится в
+#                  hostdir/binpkgs).
+#
+# Это СКЕЛЕТ — перед сабмитом в void-packages проверьте:
+#  1. checksum — sha256 реального tar.gz тега: xbps-src сверяет строго,
+#     SKIP-режима нет (в отличие от makepkg/b2sums в PKGBUILD Arch).
+#     Скачайте архив, подставьте `sha256sum <файл>`.
+#  2. maintainer — void-packages НЕ принимает адреса users.noreply.github.com
+#     (Manual.md, "maintainer"): замените на реальный e-mail.
+#  3. Сервисный каталог runit ставится из packaging/runit/ репозитория
+#     (do_install). "Правильный" путь для void-packages — vsv: перенесите
+#     run и log/run в srcpkgs/mailnotify/files/mailnotify/ и вызовите
+#     `vsv mailnotify` (vsv сам делает run исполняемым и при отсутствии
+#     log/ создаёт под-сервис с vlogger — Manual.md, "vsv").
+#  4. Кросс-сборка (CROSS_BUILD): может понадобиться build_helper=rust /
+#     XBPS_RUST_TARGET — проверьте при необходимости.
+# При каждом релизе синхронизируйте version с версией в Cargo.toml и тегом
+# v$version.
+
+# Template file for 'mailnotify'
+pkgname=mailnotify
+version=0.5.0
+revision=1
+short_desc="Any-mail-to-Telegram-bot connector: IMAP daemon with notifications"
+maintainer="vampiresurviv0r <vampiresurviv0r@users.noreply.github.com>"
+license="MIT"
+homepage="https://github.com/vampiresurviv0r/mailnotify"
+distfiles="https://github.com/vampiresurviv0r/mailnotify/archive/refs/tags/v${version}.tar.gz"
+# TODO: заменить на sha256 tar.gz выше (плейсхолдер — для локальной сборки).
+checksum="0000000000000000000000000000000000000000000000000000000000000000"
+
+# Архив тега v$version распаковывается в mailnotify-$version (= ${pkgname}-
+# ${version} — дефолтный wrksrc; codeload срезает ведущий v).
+
+# cargo — host-инструмент сборки (пакет cargo тянет rust/rustc — srcpkgs/
+# cargo в void-packages: depends="rust"); openssl-devel — для openssl-sys
+# (pkg-config); номенклатура Void — *-devel.
+hostmakedepends="cargo"
+makedepends="openssl-devel"
+# Runtime-зависимости от библиотек xbps-src добавляет сам по soname
+# (libssl.so.3 → libssl3, libcrypto.so.3 → libcrypto3 через common/shlibs —
+# Manual.md, "About the many types of depends variables"); дублировать их
+# в depends НЕЛЬЗЯ.
+
+# Каталог для логов svlogd (log-скрипт ставится в /etc/sv/mailnotify/log/run):
+# 0700, а не 0755 — в логах ПДн (темы/отправители писем), каталог не должен
+# быть доступен другим локальным пользователям (svlogd работает от root).
+make_dirs="/var/log/mailnotify 0700 root root"
+
+do_build() {
+	cargo build --release --locked
+}
+
+do_install() {
+	vbin target/release/mailnotify
+
+	# Сервисный каталог runit (/etc/sv/mailnotify) — см. комментарий 3 выше.
+	# В run-скрипте bin="/usr/local/bin/mailnotify" — путь ручного монтажа;
+	# vbin кладёт бинарь в /usr/bin/mailnotify. Подменяем путь в
+	# устанавливаемой копии (sed -i), иначе сервис укажет на несуществующий
+	# файл. (log/run пути к бинарю не содержит.)
+	install -Dm755 packaging/runit/run "${DESTDIR}/etc/sv/mailnotify/run"
+	sed -i 's|/usr/local/bin/mailnotify|/usr/bin/mailnotify|' "${DESTDIR}/etc/sv/mailnotify/run"
+	install -Dm755 packaging/runit/log/run "${DESTDIR}/etc/sv/mailnotify/log/run"
+
+	vdoc README.md
+	vlicense LICENSE
+}

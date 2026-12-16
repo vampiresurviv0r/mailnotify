@@ -1,0 +1,61 @@
+#!/sbin/openrc-run
+#
+# Пример openrc-скрипта демона mailnotify — Alpine/Gentoo/Artix (openrc).
+#
+# КУДА КОПИРОВАТЬ: /etc/init.d/mailnotify
+# Права:           chmod 755 mailnotify (в репозитории скрипты хранятся как
+#                  644 — на Windows execute-бит не выставляется).
+# Включение:       rc-update add mailnotify default
+#                  (выключение — rc-update del mailnotify default)
+# Управление:      rc-service mailnotify start|stop|status|restart
+#
+# Демон НЕ демонизируется сам (работает в переднем плане) — openrc сам
+# ставит его в фон: command_background="yes" заставляет start-stop-daemon
+# выполнить --make-pidfile/--pidfile (openrc-run(8)), поэтому pidfile
+# обязателен. ВАЖНО: этот pidfile — СЛУЖЕБНЫЙ для openrc (PID демона для
+# stop/status); собственный лок-файл демона (две строки: PID + путь к
+# конфигу, ~/.cache/mailnotify/) — отдельный, с ним не конфликтует.
+#
+# openrc исполняет сервисы от root. command_user передаётся в
+# start-stop-daemon --user: демон запускается от указанного пользователя, и
+# start-stop-daemon (реализация openrc) выставляет $HOME из passwd-записи
+# этого пользователя (start-stop-daemon.openrc(8): "-u, --user user[:group] —
+# start the daemon as the user and update $HOME accordingly"). XDG-
+# переменные не выставляются, но фолбэков демона от HOME достаточно: конфиг
+# ~/.config/mailnotify/config.toml, state/лог ~/.local/state/mailnotify/,
+# лок ~/.cache/mailnotify/ (XDG_RUNTIME_DIR не задан — per-user фолбэк).
+# Пользователь должен существовать (Alpine: adduser -D -h /home/mailnotify
+# mailnotify; Gentoo: useradd -m mailnotify).
+#
+# ВНИМАНИЕ: `mailnotify onboard` запускать ОДИН РАЗ вручную от этого
+# пользователя до включения сервиса (мастеру нужен TTY; у openrc его нет).
+# Сигнал остановки по умолчанию SIGTERM (stopsig, openrc-run(8)) — демон
+# корректно его обрабатывает с 0.3.0, доп. хуки не нужны.
+#
+# Лог: демон пишет свой файл в ~/.local/state/mailnotify/ пользователя;
+# stdout/stderr при command_background наследуются openrc — при желании
+# задайте output_log/error_log (openrc-run(8)).
+
+# --- поправить под себя ---
+# Пользователь-владелец конфига (демон работает от него; опционально группа
+# через двоеточие: command_user="mailnotify:mailnotify"):
+command_user="mailnotify"
+# Путь к бинарю (поправьте под свой путь установки; пакеты Alpine/Gentoo
+# подменяют его на /usr/bin/mailnotify при установке):
+command="/usr/local/bin/mailnotify"
+
+command_background="yes"
+# pidfile — в root-каталоге с pid-файлами (/run; гайд OpenRC рекомендует
+# /run на Linux; если /run нет — /var/run/mailnotify.pid):
+pidfile="/run/mailnotify.pid"
+
+description="mailnotify — демон «любая почта → Telegram-бот» (IMAP-ворчер)"
+
+depend() {
+	# Демону нужна сеть (IMAP-сервер + api.telegram.org). Осторожно с
+	# "need net" (гайд OpenRC, service-script-guide.md, секция "Be wary of
+	# 'need net' dependencies"): loopback сам по себе не удовлетворяет
+	# "net". Демон переживает недоступность сети (повторы с бэк-оффом),
+	# так что при желании ослабьте до "use net".
+	need net
+}
