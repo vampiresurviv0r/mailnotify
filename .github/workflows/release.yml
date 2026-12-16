@@ -501,6 +501,12 @@ jobs:
             нужны. OpenSSL пересобирается с каждым релизом. Для Alpine также
             доступны APKBUILD (`packaging/alpine/APKBUILD`) и runit/openrc-
             скрипты (`packaging/`).
+          - Примечание: musl-сборки статически слинкованы с OpenSSL 3.6.3
+            (openssl-src 300.6.1+3.6.3); по данным openssl.org, ветка 3.6
+            больше не получает security-фиксы (advisories ноя–дек. 2026
+            патчат 4.1.1/4.0.4/3.5.10/3.0.24). OpenSSL в musl-бинарнике
+            используется только для IMAP-TLS (Telegram — rustls); glibc-
+            сборки используют системный OpenSSL дистрибутива.
           - Windows on ARM: нативная сборка arm64 — `mailnotify_<версия>_windows-arm64.zip`
             (бинарь + install-autostart.ps1 + документация); x64-инсталлятор
             тоже работает через эмуляцию Prism.
@@ -540,6 +546,12 @@ jobs:
             with every release. For Alpine, APKBUILD
             (`packaging/alpine/APKBUILD`) and runit/openrc scripts
             (`packaging/`) are also available.
+          - Note: the musl builds are statically linked with OpenSSL 3.6.3
+            (openssl-src 300.6.1+3.6.3); per openssl.org data, the 3.6
+            branch no longer receives security fixes (Nov–Dec 2026
+            advisories patch 4.1.1/4.0.4/3.5.10/3.0.24). The OpenSSL in
+            the musl binary is used only for IMAP-TLS (Telegram — rustls);
+            the glibc builds use the distribution's system OpenSSL.
           - Windows on ARM: native arm64 build — `mailnotify_<version>_windows-arm64.zip`
             (binary + install-autostart.ps1 + docs); the x64 installer also
             runs via Prism emulation.

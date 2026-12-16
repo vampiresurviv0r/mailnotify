@@ -19,7 +19,7 @@
 
 COMMENT =	"any mail to Telegram bot" connector: an IMAP daemon with notifications
 
-V =		0.5.0
+V =		0.6.0
 DIST_TUPLE +=	github vampiresurviv0r mailnotify v${V} .
 
 CATEGORIES =	mail

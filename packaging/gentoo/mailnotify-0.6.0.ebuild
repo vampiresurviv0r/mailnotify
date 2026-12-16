@@ -2,7 +2,7 @@
 #
 # КУДА ПОЛОЖИТЬ: ebuild не берётся из произвольных каталогов — файл кладётся
 # в свой overlay Portage. Пример: каталог overlay /usr/local/overlay со
-# структурой app-misc/mailnotify/mailnotify-0.5.0.ebuild (+ repos.conf или
+# структурой app-misc/mailnotify/mailnotify-0.6.0.ebuild (+ repos.conf или
 # layman/extempkg для подключения). Категорию выберите сами (здесь —
 # app-misc; можно, например, app-mail, если появится такая категория).
 #
@@ -24,7 +24,7 @@
 #  4. Фазы src_test нет — при желании добавьте её с cargo test --locked
 #     (юнит-тесты проекта; см. check() в packaging/alpine/APKBUILD).
 #  5. Перед emerge из overlay нужен сгенерированный digest-файл: `ebuild
-#     mailnotify-0.5.0.ebuild manifest`. Portage без него откажется ставить
+#     mailnotify-0.6.0.ebuild manifest`. Portage без него откажется ставить
 #     пакет (fail-safe: проверка целостности дистрибутива из SRC_URI).
 #  6. musl-профили Gentoo: Cargo.toml включает vendored openssl
 #     АВТОМАТИЧЕСКИ на musl-хостах (cfg(target_env = "musl")) — тогда нужен
