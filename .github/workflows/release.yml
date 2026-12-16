@@ -2,10 +2,13 @@
 # (arm64 + x86_64):
 # - push тега v* — cargo test + сборки: .deb и tar.gz для Linux x86_64
 #   (release-джоба), tar.gz для Linux aarch64 (linux-arm — нативный раннер
-#   ubuntu-24.04-arm), zip для Windows arm64 (windows-arm — нативный раннер
-#   windows-11-arm), tar.gz для macOS (macos: arm64 + кросс-сборка x86_64);
-#   публикация GitHub Release через gh CLI (токен — github.token, секретов нет);
-# - push в main — быстрая проверка (тесты + сборка на Linux и macOS).
+#   ubuntu-24.04-arm), статические musl tar.gz для Linux x86_64 + arm64
+#   (linux-musl-* — docker-контейнер rust:alpine на нативных arch-раннерах),
+#   zip для Windows arm64 (windows-arm — нативный раннер windows-11-arm),
+#   tar.gz для macOS (macos: arm64 + кросс-сборка x86_64); публикация GitHub
+#   Release через gh CLI (токен — github.token, секретов нет);
+# - push в main — быстрая проверка (тесты + сборка на Linux и macOS; musl
+#   здесь не валидируется — только по тегам).
 # Только стандартные шаги GitHub + gh CLI (на раннере установлен); сторонние
 # marketplace-экшены не используются. PR из форков триггером не является.
 name: release
@@ -186,6 +189,153 @@ jobs:
             mailnotify_*_arm64.deb
           if-no-files-found: error
 
+  # Linux x86_64 musl по тегу v*: полностью статическая сборка (vendored
+  # openssl) в docker-контейнере rust:1.100.1-alpine на раннере ubuntu-latest
+  # (нативный arch: host контейнера == таргет-трипл, QEMU не нужен). Образ
+  # запинен ради воспроизводимости (прецедент — пин cargo-deb): alpine 3.25 +
+  # Rust 1.100.1 (>= MSRV 1.88), default-host x86_64-unknown-linux-musl.
+  # OpenSSL компилируется из исходников (openssl-src) → tar.gz с нулевыми
+  # рантайм-зависимостями: работает на любом Linux-дистрибутиве, включая
+  # Alpine. Версия OpenSSL обновляется вместе с обновлениями крейта —
+  # пересобирается при каждом релизе. Артефакты забирает release-джоба
+  # и докладывает в GitHub Release.
+  linux-musl-x86_64:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # OpenSSL из исходников собирается долго.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
+      # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
+      # release-джобы.
+      - name: Сверка тега с версией в Cargo.toml
+        run: |
+          cargo_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error file=Cargo.toml::тег $GITHUB_REF_NAME не совпадает с версией Cargo.toml ($cargo_version) — поправьте Cargo.toml или пересоздайте тег"
+            exit 1
+          fi
+
+      # Всё в ОДНОМ контейнере (тесты + сборка + проверка статичности +
+      # архив): каждый docker run — свежий контейнер, кэша cargo между шагами
+      # нет; после контейнера host-cargo в этой джобе не запускается.
+      # Контейнер от root (без --user): apk add внутри — root-операция
+      # (пишет /etc/apk/world и базу apk), под uid раннера она упала бы.
+      # Пакеты для openssl-src: make + perl (perl Configure); file — для
+      # проверки статичности. В образе уже есть gcc + musl-dev + ca-certificates.
+      - name: Сборка (тесты + сборка + tar.gz)
+        run: |
+          set -eu
+          docker run --rm \
+            -e VERSION="${GITHUB_REF_NAME#v}" \
+            -v "$PWD":/workspace \
+            -w /workspace \
+            rust:1.100.1-alpine \
+            sh -c '
+              set -eu
+              apk add --no-cache make perl file
+              cargo test --locked --target x86_64-unknown-linux-musl
+              cargo build --release --locked --target x86_64-unknown-linux-musl
+              # Проверка статичности: "statically linked" (иначе джоба падает).
+              # ldd как проверка НЕ используется — на статик-бинаре он печатает
+              # "not a dynamic executable" и возвращает ненулевой код.
+              file target/x86_64-unknown-linux-musl/release/mailnotify | grep -q "statically linked"
+              ls -lh target/x86_64-unknown-linux-musl/release/mailnotify
+              staging="mailnotify"
+              rm -rf "$staging" "mailnotify_${VERSION}_linux-x86_64-musl.tar.gz"
+              mkdir -p "$staging/bin" "$staging/share/doc/mailnotify" "$staging/lib/systemd/user"
+              cp target/x86_64-unknown-linux-musl/release/mailnotify "$staging/bin/mailnotify"
+              cp README.md LICENSE "$staging/share/doc/mailnotify/"
+              cp packaging/linux/mailnotify.service "$staging/lib/systemd/user/mailnotify.service"
+              tar -czf "mailnotify_${VERSION}_linux-x86_64-musl.tar.gz" "$staging"
+              rm -rf "$staging"
+              ls -lh "mailnotify_${VERSION}_linux-x86_64-musl.tar.gz"
+            '
+
+      - name: Загрузка артефактов
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-musl-x86_64-tar-gz
+          path: mailnotify_*_linux-x86_64-musl.tar.gz
+          if-no-files-found: error
+
+  # Linux arm64 musl по тегу v*: полностью статическая сборка (vendored
+  # openssl) в docker-контейнере rust:1.100.1-alpine на нативном arm-раннере
+  # ubuntu-24.04-arm (бесплатен для публичных репозиториев; docker в образе;
+  # образ multi-arch — arm64v8, host контейнера == aarch64-unknown-linux-musl,
+  # QEMU не нужен). Версия OpenSSL обновляется вместе с обновлениями крейта —
+  # пересобирается при каждом релизе. Артефакты забирает release-джоба
+  # и докладывает в GitHub Release.
+  linux-musl-arm64:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04-arm
+    # OpenSSL из исходников на arm-раннере собирается медленно.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
+      # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
+      # release-джобы.
+      - name: Сверка тега с версией в Cargo.toml
+        run: |
+          cargo_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$cargo_version" != "$tag_version" ]; then
+            echo "::error file=Cargo.toml::тег $GITHUB_REF_NAME не совпадает с версией Cargo.toml ($cargo_version) — поправьте Cargo.toml или пересоздайте тег"
+            exit 1
+          fi
+
+      # Всё в ОДНОМ контейнере (тесты + сборка + проверка статичности +
+      # архив): каждый docker run — свежий контейнер, кэша cargo между шагами
+      # нет; после контейнера host-cargo в этой джобе не запускается.
+      # Контейнер от root (без --user): apk add внутри — root-операция
+      # (пишет /etc/apk/world и базу apk), под uid раннера она упала бы.
+      # Пакеты для openssl-src: make + perl (perl Configure); file — для
+      # проверки статичности. В образе уже есть gcc + musl-dev + ca-certificates.
+      - name: Сборка (тесты + сборка + tar.gz)
+        run: |
+          set -eu
+          docker run --rm \
+            -e VERSION="${GITHUB_REF_NAME#v}" \
+            -v "$PWD":/workspace \
+            -w /workspace \
+            rust:1.100.1-alpine \
+            sh -c '
+              set -eu
+              apk add --no-cache make perl file
+              cargo test --locked --target aarch64-unknown-linux-musl
+              cargo build --release --locked --target aarch64-unknown-linux-musl
+              # Проверка статичности: "statically linked" (иначе джоба падает).
+              # ldd как проверка НЕ используется — на статик-бинаре он печатает
+              # "not a dynamic executable" и возвращает ненулевой код.
+              file target/aarch64-unknown-linux-musl/release/mailnotify | grep -q "statically linked"
+              ls -lh target/aarch64-unknown-linux-musl/release/mailnotify
+              staging="mailnotify"
+              rm -rf "$staging" "mailnotify_${VERSION}_linux-arm64-musl.tar.gz"
+              mkdir -p "$staging/bin" "$staging/share/doc/mailnotify" "$staging/lib/systemd/user"
+              cp target/aarch64-unknown-linux-musl/release/mailnotify "$staging/bin/mailnotify"
+              cp README.md LICENSE "$staging/share/doc/mailnotify/"
+              cp packaging/linux/mailnotify.service "$staging/lib/systemd/user/mailnotify.service"
+              tar -czf "mailnotify_${VERSION}_linux-arm64-musl.tar.gz" "$staging"
+              rm -rf "$staging"
+              ls -lh "mailnotify_${VERSION}_linux-arm64-musl.tar.gz"
+            '
+
+      - name: Загрузка артефактов
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-musl-arm64-tar-gz
+          path: mailnotify_*_linux-arm64-musl.tar.gz
+          if-no-files-found: error
+
   # Windows arm64 по тегу v*: нативная сборка (host == target) на раннере
   # windows-11-arm — public preview, бесплатен для публичных репозиториев;
   # в образе уже Rust + MSVC ARM64-тулчейн. x64-инсталлятор на ARM Windows
@@ -237,11 +387,11 @@ jobs:
           path: mailnotify_*_windows-arm64.zip
           if-no-files-found: error
 
-  # Релиз по тегу v*: deb + tar.gz + zip (Linux x86_64 + arm64, Windows arm64,
-  # macOS) + публикация GitHub Release.
+  # Релиз по тегу v*: deb + tar.gz (glibc + статические musl) + zip (Linux
+  # x86_64 + arm64, Windows arm64, macOS) + публикация GitHub Release.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, linux-arm, windows-arm]
+    needs: [macos, linux-arm, windows-arm, linux-musl-x86_64, linux-musl-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -263,6 +413,20 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: linux-arm64
+
+      # Статические musl tar.gz из джоб linux-musl-* (после загрузки — в
+      # КОРНЕ workspace, под glob'ом в массиве assets ниже; суффикс -musl не
+      # конфликтует с glibc-глобами: *_linux-x86_64.tar.gz vs
+      # *_linux-x86_64-musl.tar.gz).
+      - name: Загрузка Linux musl x86_64-артефактов
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-musl-x86_64-tar-gz
+
+      - name: Загрузка Linux musl arm64-артефактов
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-musl-arm64-tar-gz
 
       # Windows arm64 zip из джобы windows-arm.
       - name: Загрузка Windows ARM-артефактов
@@ -318,7 +482,7 @@ jobs:
       - name: Черновик notes релиза
         run: |
           cat > release-notes.md <<'EOF'
-          mailnotify — коннектор «любая почта → Telegram-бот». Пакеты: Linux (x86_64 + arm64), Windows (arm64), macOS (arm64 + x86_64); BSD (FreeBSD/OpenBSD/NetBSD) — только исходники.
+          mailnotify — коннектор «любая почта → Telegram-бот». Пакеты: Linux (x86_64 + arm64; glibc + статические musl), Windows (arm64), macOS (arm64 + x86_64); BSD (FreeBSD/OpenBSD/NetBSD) — только исходники.
 
           **RU**
           - `.deb` (x86_64, Ubuntu 22.04+/Debian 12+): `sudo apt install ./mailnotify_<версия>_amd64.deb`.
@@ -329,6 +493,14 @@ jobs:
             (`mailnotify_<версия>_linux-arm64.tar.gz`); требования те же, что
             у x86_64: Ubuntu 22.04+/Debian 12+ arm64, системный OpenSSL
             (`libssl3`).
+          - Статические musl `tar.gz` для Linux (x86_64 —
+            `mailnotify_<версия>_linux-x86_64-musl.tar.gz`, arm64 —
+            `mailnotify_<версия>_linux-arm64-musl.tar.gz`): полностью
+            статический бинарь (OpenSSL вкомпилован), работает на любом
+            Linux-дистрибутиве, включая Alpine; рантайм-зависимости не
+            нужны. OpenSSL пересобирается с каждым релизом. Для Alpine также
+            доступны APKBUILD (`packaging/alpine/APKBUILD`) и runit/openrc-
+            скрипты (`packaging/`).
           - Windows on ARM: нативная сборка arm64 — `mailnotify_<версия>_windows-arm64.zip`
             (бинарь + install-autostart.ps1 + документация); x64-инсталлятор
             тоже работает через эмуляцию Prism.
@@ -360,6 +532,14 @@ jobs:
             (`mailnotify_<version>_linux-arm64.tar.gz`); the requirements are
             the same as x86_64: Ubuntu 22.04+/Debian 12+ arm64, system OpenSSL
             (`libssl3`).
+          - Static musl `tar.gz` for Linux (x86_64 —
+            `mailnotify_<version>_linux-x86_64-musl.tar.gz`, arm64 —
+            `mailnotify_<version>_linux-arm64-musl.tar.gz`): fully static
+            binary (OpenSSL built in), runs on any Linux distribution
+            including Alpine; no runtime dependencies. OpenSSL is rebuilt
+            with every release. For Alpine, APKBUILD
+            (`packaging/alpine/APKBUILD`) and runit/openrc scripts
+            (`packaging/`) are also available.
           - Windows on ARM: native arm64 build — `mailnotify_<version>_windows-arm64.zip`
             (binary + install-autostart.ps1 + docs); the x64 installer also
             runs via Prism emulation.
@@ -395,6 +575,8 @@ jobs:
             target/debian/mailnotify_"${version}"_*.deb
             mailnotify_"${version}"_linux-x86_64.tar.gz
             mailnotify_"${version}"_linux-arm64.tar.gz
+            mailnotify_"${version}"_linux-x86_64-musl.tar.gz
+            mailnotify_"${version}"_linux-arm64-musl.tar.gz
             mailnotify_"${version}"_arm64.deb
             mailnotify_"${version}"_macos-*.tar.gz
             mailnotify_"${version}"_windows-arm64.zip

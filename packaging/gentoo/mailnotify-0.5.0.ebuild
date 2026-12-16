@@ -26,6 +26,12 @@
 #  5. Перед emerge из overlay нужен сгенерированный digest-файл: `ebuild
 #     mailnotify-0.5.0.ebuild manifest`. Portage без него откажется ставить
 #     пакет (fail-safe: проверка целостности дистрибутива из SRC_URI).
+#  6. musl-профили Gentoo: Cargo.toml включает vendored openssl
+#     АВТОМАТИЧЕСКИ на musl-хостах (cfg(target_env = "musl")) — тогда нужен
+#     dev-lang/perl в BDEPEND (perl Configure при компиляции OpenSSL из
+#     исходников), а бинарь получается полностью статическим (dev-libs/openssl
+#     в DEPEND не нужен). Данный скелет написан для glibc-профиля
+#     (системный OpenSSL).
 
 EAPI=8
 

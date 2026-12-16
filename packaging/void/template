@@ -38,9 +38,13 @@ checksum="0000000000000000000000000000000000000000000000000000000000000000"
 
 # cargo — host-инструмент сборки (пакет cargo тянет rust/rustc — srcpkgs/
 # cargo в void-packages: depends="rust"); openssl-devel — для openssl-sys
-# (pkg-config); номенклатура Void — *-devel.
+# (pkg-config) на glibc-Void; номенклатура Void — *-devel.
 hostmakedepends="cargo"
-makedepends="openssl-devel"
+# perl — для openssl-src на musl-Void: Cargo.toml включает vendored openssl
+# АВТОМАТИЧЕСКИ на musl-хостах (компиляция OpenSSL из исходников — perl
+# Configure); на glibc-Void vendored не включается (системный OpenSSL —
+# поэтому openssl-devel остаётся).
+makedepends="openssl-devel perl"
 # Runtime-зависимости от библиотек xbps-src добавляет сам по soname
 # (libssl.so.3 → libssl3, libcrypto.so.3 → libcrypto3 через common/shlibs —
 # Manual.md, "About the many types of depends variables"); дублировать их

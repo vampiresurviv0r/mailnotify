@@ -153,6 +153,12 @@ https://github.com/vampiresurviv0r/mailnotify/releases/latest (x86_64 + arm64).
 (`mailnotify_<версия>_linux-arm64.tar.gz`); требования те же, что у x86_64:
 Ubuntu 22.04+/Debian 12+ arm64, системный OpenSSL (`libssl3`).
 
+Есть также полностью статические **musl**-сборки `tar.gz` — без
+рантайм-зависимостей (OpenSSL вкомпилован), работают на любом Linux-
+дистрибутиве, включая Alpine: `mailnotify_<версия>_linux-x86_64-musl.tar.gz`
+и `mailnotify_<версия>_linux-arm64-musl.tar.gz`. Ставятся так же, как
+обычный tar.gz (команды ниже); OpenSSL пересобирается с каждым релизом.
+
 **.deb** (рекомендуется):
 
 ```
@@ -348,11 +354,12 @@ SIGTERM, `ps -p <pid>` для проверки PID) — отдельные BSD-�
 `~/.config/mailnotify/config.toml`, `~/.local/state/mailnotify/`): во всех
 примерах пользователь сервиса — плейсхолдер (`mailnotify`); правьте переменные
 в начале файлов (`command_user`/`user`/`run-as` и пути к бинарю). Рантайм-
-зависимость — системный OpenSSL (Linux: imap → native-tls → openssl-sys).
-`mailnotify onboard` запускается ОДИН РАЗ вручную от имени пользователя-
-владельца сервиса (мастеру нужен TTY — у супервизоров его нет). Скрипты в
-репозитории хранятся без execute-бита (Windows) — после копирования сделайте
-`chmod 755`.
+зависимость glibc-сборок — системный OpenSSL (Linux: imap → native-tls →
+openssl-sys); у статических musl-сборок рантайм-зависимостей нет (OpenSSL
+вкомпилован). `mailnotify onboard` запускается ОДИН РАЗ вручную от имени
+пользователя-владельца сервиса (мастеру нужен TTY — у супервизоров его нет).
+Скрипты в репозитории хранятся без execute-бита (Windows) — после копирования
+сделайте `chmod 755`.
 
 1. **openrc** (Alpine/Gentoo/Artix): `packaging/openrc/mailnotify` →
    `/etc/init.d/mailnotify`, правка `command_user` (пользователь) и `command`
@@ -387,13 +394,16 @@ SIGTERM, `ps -p <pid>` для проверки PID) — отдельные BSD-�
    runit (`/etc/sv/mailnotify`). В шаблоне — TODO-комментарии: checksum
    (sha256 tar.gz) и maintainer (void-packages не принимает адреса
    users.noreply.github.com).
-5. **Alpine Linux**: сборка из исходников через `packaging/alpine/APKBUILD`
-   (abuild: `abuild checksum` заполнит суммы, затем `abuild deps` и
-   `abuild` — шаги в шапке файла); пакет кладёт openrc-скрипт в
-   `/etc/init.d/mailnotify` (включите `rc-update add mailnotify default`).
-   **ВАЖНО:** готовые tar.gz из Releases — glibc-сборки (ubuntu-24.04,
-   glibc ≥ 2.35) — на Alpine (musl) НАТИВНО НЕ РАБОТАЮТ; musl-бинарников в
-   релизах пока нет — только сборка из исходников.
+5. **Alpine Linux**: два варианта. (1) Статический musl `tar.gz` из
+   Releases — `mailnotify_<версия>_linux-x86_64-musl.tar.gz` (arm64 —
+   `mailnotify_<версия>_linux-arm64-musl.tar.gz`): полностью статический
+   бинарь, рантайм-зависимости не нужны. (2) Сборка из исходников через
+   `packaging/alpine/APKBUILD` (abuild: `abuild checksum` заполнит суммы,
+   затем `abuild deps` и `abuild` — шаги в шапке файла); пакет кладёт
+   openrc-скрипт в `/etc/init.d/mailnotify` (включите `rc-update add
+   mailnotify default`). Автозапуск — openrc/runit-скрипты из `packaging/`
+   (пункты 1-2 выше). Замечание: glibc tar.gz из Releases на Alpine (musl)
+   нативно не работают.
 6. **Gentoo**: скелет ebuild `packaging/gentoo/mailnotify-0.5.0.ebuild` —
    файл кладётся в свой overlay (пример категории — app-misc), затем
    `emerge app-misc/mailnotify`. Требования: dev-lang/rust ≥ 1.88 (MSRV
@@ -664,10 +674,12 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` или удалите plist (см.
 - **Сборки для Linux/macOS/Windows/BSD.** Linux-пакеты — x86_64 + arm64
   (aarch64), собраны на Ubuntu 24.04 (glibc 2.39): на старых дистрибутивах
   (glibc < 2.35 — Ubuntu 20.04, Debian 11) могут не запуститься; для них —
-  сборка из исходников. macOS-сборки (arm64 + кросс-сборка x86_64) делаются
-  в CI на macos-latest. Windows: нативный arm64 — zip-архив в Releases
-  (бинарь + install-autostart.ps1 + документация); x64-инсталлятор тоже
-  в Releases (публикуется вручную мейнтейнером). Для Arch Linux —
+  сборка из исходников. Также в релизе — полностью статические musl-сборки
+  (x86_64 + arm64, `*_linux-*-musl.tar.gz`): без рантайм-зависимостей,
+  работают на любом Linux, включая Alpine. macOS-сборки (arm64 + кросс-сборка
+  x86_64) делаются в CI на macos-latest. Windows: нативный arm64 — zip-архив
+  в Releases (бинарь + install-autostart.ps1 + документация); x64-инсталлятор
+  тоже в Releases (публикуется вручную мейнтейнером). Для Arch Linux —
   PKGBUILD (`packaging/arch/PKGBUILD`) или сборка из исходников (см.
   «Arch Linux и дистрибутивы на его базе»). BSD (FreeBSD/OpenBSD/NetBSD) —
   только исходники: BSD-раннеров в CI нет, BSD-бинарников в релизе нет
@@ -860,6 +872,12 @@ There are also packages for arm64 (aarch64 — Raspberry Pi, ARM servers, etc.):
 `.deb` (`mailnotify_<version>_arm64.deb`) and `tar.gz`
 (`mailnotify_<version>_linux-arm64.tar.gz`); the requirements are the same as
 x86_64: Ubuntu 22.04+/Debian 12+ arm64, system OpenSSL (`libssl3`).
+
+There are also fully static **musl** `tar.gz` builds — no runtime dependencies
+(OpenSSL is built in), they run on any Linux distribution including Alpine:
+`mailnotify_<version>_linux-x86_64-musl.tar.gz` and
+`mailnotify_<version>_linux-arm64-musl.tar.gz`. Install them like the regular
+tar.gz (commands below); OpenSSL is rebuilt with every release.
 
 **.deb** (recommended):
 
@@ -1059,11 +1077,12 @@ dinit (Chimera Linux/Artix/antiX). Config/state/log are per-user (XDG:
 `~/.config/mailnotify/config.toml`, `~/.local/state/mailnotify/`): in all
 examples the service user is a placeholder (`mailnotify`); edit the variables
 at the top of the files (`command_user`/`user`/`run-as` and the binary
-paths). Runtime dependency — the system OpenSSL (Linux: imap → native-tls →
-openssl-sys). `mailnotify onboard` is run ONCE manually as the service-owner
-user (the wizard needs a TTY — supervisors do not have one). The scripts in
-the repository are stored without the execute bit (Windows) — after copying
-run `chmod 755`.
+paths). Runtime dependency of the glibc builds — the system OpenSSL (Linux:
+imap → native-tls → openssl-sys); the static musl builds have no runtime
+dependencies (OpenSSL is built in). `mailnotify onboard` is run ONCE
+manually as the service-owner user (the wizard needs a TTY — supervisors do
+not have one). The scripts in the repository are stored without the execute
+bit (Windows) — after copying run `chmod 755`.
 
 1. **openrc** (Alpine/Gentoo/Artix): `packaging/openrc/mailnotify` →
    `/etc/init.d/mailnotify`, edit `command_user` (user) and `command`
@@ -1099,14 +1118,16 @@ run `chmod 755`.
    runit service directory (`/etc/sv/mailnotify`). The template has
    TODO-comments: checksum (sha256 of the tar.gz) and maintainer
    (void-packages does not accept users.noreply.github.com addresses).
-5. **Alpine Linux**: build from source via `packaging/alpine/APKBUILD`
-   (abuild: `abuild checksum` fills the sums, then `abuild deps` and
-   `abuild` — steps in the file header); the package puts the openrc
-   script into `/etc/init.d/mailnotify` (enable with `rc-update add
-   mailnotify default`). **IMPORTANT:** the ready tar.gz from Releases are
-   glibc builds (ubuntu-24.04, glibc ≥ 2.35) — they do NOT work natively on
-   Alpine (musl); there are no musl binaries in the releases yet — only
-   building from source.
+5. **Alpine Linux**: two options. (1) The static musl `tar.gz` from
+   Releases — `mailnotify_<version>_linux-x86_64-musl.tar.gz` (arm64 —
+   `mailnotify_<version>_linux-arm64-musl.tar.gz`): fully static binary, no
+   runtime dependencies. (2) Build from source via
+   `packaging/alpine/APKBUILD` (abuild: `abuild checksum` fills the sums,
+   then `abuild deps` and `abuild` — steps in the file header); the package
+   puts the openrc script into `/etc/init.d/mailnotify` (enable with
+   `rc-update add mailnotify default`). Autostart — the openrc/runit
+   scripts from `packaging/` (items 1-2 above). Note: the glibc tar.gz from
+   Releases do not work natively on Alpine (musl).
 6. **Gentoo**: the ebuild skeleton `packaging/gentoo/mailnotify-0.5.0.ebuild`
    — the file goes into your own overlay (example category — app-misc), then
    `emerge app-misc/mailnotify`. Requirements: dev-lang/rust ≥ 1.88 (the
@@ -1381,14 +1402,16 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove the plist (see
 - **Linux/macOS/Windows/BSD builds.** Linux packages — x86_64 + arm64
   (aarch64), built on Ubuntu 24.04 (glibc 2.39): on older distributions
   (glibc < 2.35 — Ubuntu 20.04, Debian 11) they may not start; build from
-  source for those. macOS builds (arm64 + cross-built x86_64) are produced
-  in CI on macos-latest. Windows: native arm64 — a zip archive in Releases
-  (binary + install-autostart.ps1 + docs); the x64 installer is also in
-  Releases (published manually by the maintainer). For Arch Linux — PKGBUILD
-  (`packaging/arch/PKGBUILD`) or build from source (see "Arch Linux and
-  distributions based on it"). BSD (FreeBSD/OpenBSD/NetBSD) — source only:
-  there are no BSD runners in CI, so there are no BSD binaries in the
-  release (see "BSD (FreeBSD / OpenBSD / NetBSD)").
+  source for those. The release also includes fully static musl builds
+  (x86_64 + arm64, `*_linux-*-musl.tar.gz`): no runtime dependencies, they
+  run on any Linux including Alpine. macOS builds (arm64 + cross-built
+  x86_64) are produced in CI on macos-latest. Windows: native arm64 — a zip
+  archive in Releases (binary + install-autostart.ps1 + docs); the x64
+  installer is also in Releases (published manually by the maintainer). For
+  Arch Linux — PKGBUILD (`packaging/arch/PKGBUILD`) or build from source
+  (see "Arch Linux and distributions based on it"). BSD (FreeBSD/OpenBSD/
+  NetBSD) — source only: there are no BSD runners in CI, so there are no
+  BSD binaries in the release (see "BSD (FreeBSD / OpenBSD / NetBSD)").
 
 ### Project structure
 

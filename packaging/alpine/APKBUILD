@@ -1,7 +1,8 @@
 # APKBUILD для Alpine Linux — сборка демона из исходников. Alpine —
-# дистрибутив с musl: готовые tar.gz из GitHub Releases — glibc-сборки
-# (ubuntu-24.04, glibc ≥ 2.35) — на Alpine НАТИВНО НЕ РАБОТАЮТ; musl-
-# бинарников в релизах пока нет, поэтому только сборка из исходников.
+# дистрибутив с musl: готовые glibc tar.gz из GitHub Releases (ubuntu-24.04,
+# glibc ≥ 2.35) на Alpine НАТИВНО НЕ РАБОТАЮТ; в релизах также есть
+# статические musl tar.gz (vendored openssl, без рантайм-зависимостей) —
+# APKBUILD остаётся для сборки из исходников.
 #
 # Локальная сборка (abuild):
 #   apk add abuild
@@ -42,15 +43,18 @@ pkgdesc="Open-source 'any mail to Telegram bot' connector: IMAP daemon"
 url="https://github.com/vampiresurviv0r/mailnotify"
 license="MIT"
 arch="x86_64 aarch64"
-# Runtime: системный OpenSSL (imap → native-tls → openssl-sys). Точные имена
-# рантайм-библиотек Alpine: libssl3/libcrypto3 — под-пакеты openssl (зависит
-# основной пакет openssl; пример точечных рантайм-зависимостей в aports:
-# openssh — depends="libcrypto3>=3.1.0").
-depends="libssl3 libcrypto3"
-# cargo (тянет rust/rustc), openssl-dev + pkgconfig — для openssl-sys
-# (pkg-config), build-base — компилятор/линковщик (pkgconfig в build-base
-# НЕТ — проверено по APKBUILD build-base).
-makedepends="cargo openssl-dev build-base pkgconfig"
+# Бинарь полностью статический: vendored OpenSSL компилируется из исходников
+# при сборке (Cargo.toml: [target.'cfg(target_env = "musl")'.dependencies]
+# openssl vendored — включается АВТОМАТИЧЕСКИ на любом musl-хосте, в т.ч. при
+# нативной сборке abuild). Рантайм-зависимостей нет; пустой depends в aports
+# допустим (пакеты без зависимостей переменную часто опускают целиком —
+# пример main/tzdata; -doc под-пакеты тоже без depends).
+depends=""
+# cargo (тянет rust/rustc), build-base — компилятор/линковщик, perl — для
+# сборки openssl-src (perl Configure при компиляции OpenSSL из исходников;
+# build-base perl НЕ тянет). openssl-dev/pkgconfig при vendored не нужны:
+# OpenSSL собирается из исходников, системный не опрашивается.
+makedepends="cargo build-base perl"
 # Сборка требует сеть: cargo тянет крейты с crates.io. Сеть изолирует только
 # `abuild rootbld` (чистый chroot): внутри rootbld bubblewrap запускается с
 # --unshare-net, если не задан options="net" (abuild.in); options="net" —

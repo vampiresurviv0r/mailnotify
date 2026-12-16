@@ -24,6 +24,31 @@ toml = "1"
 ratatui = "0.29"
 crossterm = "0.28"
 
+# Полностью статические musl-сборки (Alpine и любой другой Linux): vendored
+# openssl — крейт компилирует OpenSSL из исходников (openssl-src) → tar.gz
+# без рантайм-зависимостей. На gnu/msvc-таргетах cfg не матчится — влияние
+# нулевое (системный OpenSSL, как раньше). Версия унифицирована с openssl
+# 0.10.x от native-tls (feature unification).
+# TODO (security, 12.2026): принятие риска — вендорится OpenSSL ветки 3.6.
+# openssl-sys 0.9.118 запиняет openssl-src диапазоном ^300.2.0 → 300.6.1+3.6.3
+# (OpenSSL 3.6.3, июнь 2026). По состоянию на дек. 2026 ветка 3.6 EOL-
+# скатывается: её нет в списке поддерживаемых на openssl.org (поддерживаются
+# 4.1/4.0/3.5-LTS — Release Strategy), и advisories ноя–дек. 2026 (13 CVE)
+# патчат 4.1.1/4.0.4/3.5.10/3.0.24/1.1.1zk/1.0.2zt — 3.6 не фигурирует в
+# Affected; последний крейт ветки 3.6 — openssl-src 300.6.1+3.6.3. Почему
+# приемлемо: OpenSSL в демоне — только TLS-клиент IMAP (imap → native-tls →
+# openssl-sys; Telegram — reqwest с rustls, не OpenSSL); без ECH/QUIC/CMS/
+# AES-SIV — прямых эксплойтов по advisories не видно. glibc-артефакты не
+# затронуты (системный libssl3 патчится дистрибутивами). Путь апгрейда: при
+# появлении в vendored-диапазоне openssl-sys 0.9.x крейта openssl-src 400.x
+# (OpenSSL 4.0.4+/4.1.x — поддерживаемые ветки) обновить цепочку (cargo
+# update) и пересобрать musl-артефакты; OpenSSL пересобирается при каждом
+# релизе — следить за openssl.org/news/vulnerabilities и обновлениями
+# крейта. openssl 0.10.82 / openssl-sys 0.9.118 — последние в своих линейках
+# на 11.2026.
+[target.'cfg(target_env = "musl")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
 # Метаданные Debian-пакета (крейт cargo-deb): .deb собирается в CI на Linux
 # (.github/workflows/release.yml) и публикуется в GitHub Releases.
 # Runtime-зависимость — системный OpenSSL (Linux/BSD: imap → native-tls →
@@ -50,13 +75,14 @@ extended-description = """\
 (~/.config/mailnotify, ~/.local/state/mailnotify); автозапуск — systemd \
 user-unit; macOS — нативные каталоги ~/Library и LaunchAgent; BSD \
 (FreeBSD/OpenBSD/NetBSD) — поддержка на уровне исходников. Готовые бинарники \
-(включая Linux aarch64 и Windows arm64) — в GitHub Releases. \
+(включая статические musl-сборки для любого Linux, Linux aarch64 и Windows \
+arm64) — в GitHub Releases. \
 EN: IMAP-to-Telegram daemon — watches any provider's IMAP mailbox \
 and pushes notifications to your own Telegram bot; sender filter, folder \
 monitoring; XDG config/state/log paths (macOS — native ~/Library paths); \
 systemd user-unit / LaunchAgent for autostart; BSD (FreeBSD/OpenBSD/NetBSD) — \
-source-level support; prebuilt binaries (incl. Linux aarch64 and Windows \
-arm64) — in GitHub Releases."""
+source-level support; prebuilt binaries (incl. static musl builds for any \
+Linux, Linux aarch64 and Windows arm64) — in GitHub Releases."""
 assets = [
     ["target/release/mailnotify", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/mailnotify/README.md", "644"],
