@@ -241,11 +241,18 @@ jobs:
               apk add --no-cache make perl file
               cargo test --locked --target x86_64-unknown-linux-musl
               cargo build --release --locked --target x86_64-unknown-linux-musl
-              # Проверка статичности: "statically linked" (иначе джоба падает).
+              # Проверка статичности: вывод file() — в лог (диагностика первого
+              # прогона), при несовпадении — аннотация ::error с содержимым.
               # ldd как проверка НЕ используется — на статик-бинаре он печатает
               # "not a dynamic executable" и возвращает ненулевой код.
-              file target/x86_64-unknown-linux-musl/release/mailnotify | grep -q "statically linked"
-              ls -lh target/x86_64-unknown-linux-musl/release/mailnotify
+              bin="target/x86_64-unknown-linux-musl/release/mailnotify"
+              file_out=$(file "$bin" 2>&1) || true
+              echo "file: $file_out"
+              case "$file_out" in
+                *"statically linked"*) : ;;
+                *) echo "::error file=.github/workflows/release.yml::assert статичности провалился — file(): $file_out"; exit 1 ;;
+              esac
+              ls -lh "$bin"
               staging="mailnotify"
               rm -rf "$staging" "mailnotify_${VERSION}_linux-x86_64-musl.tar.gz"
               mkdir -p "$staging/bin" "$staging/share/doc/mailnotify" "$staging/lib/systemd/user"
@@ -313,11 +320,18 @@ jobs:
               apk add --no-cache make perl file
               cargo test --locked --target aarch64-unknown-linux-musl
               cargo build --release --locked --target aarch64-unknown-linux-musl
-              # Проверка статичности: "statically linked" (иначе джоба падает).
+              # Проверка статичности: вывод file() — в лог (диагностика первого
+              # прогона), при несовпадении — аннотация ::error с содержимым.
               # ldd как проверка НЕ используется — на статик-бинаре он печатает
               # "not a dynamic executable" и возвращает ненулевой код.
-              file target/aarch64-unknown-linux-musl/release/mailnotify | grep -q "statically linked"
-              ls -lh target/aarch64-unknown-linux-musl/release/mailnotify
+              bin="target/aarch64-unknown-linux-musl/release/mailnotify"
+              file_out=$(file "$bin" 2>&1) || true
+              echo "file: $file_out"
+              case "$file_out" in
+                *"statically linked"*) : ;;
+                *) echo "::error file=.github/workflows/release.yml::assert статичности провалился — file(): $file_out"; exit 1 ;;
+              esac
+              ls -lh "$bin"
               staging="mailnotify"
               rm -rf "$staging" "mailnotify_${VERSION}_linux-arm64-musl.tar.gz"
               mkdir -p "$staging/bin" "$staging/share/doc/mailnotify" "$staging/lib/systemd/user"
