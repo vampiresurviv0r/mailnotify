@@ -33,8 +33,9 @@ use crate::imap_mail::MailEvent;
 /// очередь не росла бесконечно.
 const EVENT_QUEUE_CAPACITY: usize = 100;
 
-/// Общий таймаут на отправку одного уведомления — страховка от зависшей
-/// отправки, чтобы задача отправки не блокировалась навечно.
+/// Общий бюджет на отправку одного уведомления — передаётся в send_message
+/// как дедлайн (R7): она сама выходит по нему, поэтому внутренний худший
+/// случай ретраев не может превысить этот бюджет.
 const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// Сколько ждать финального дренажа очереди отправки при остановке.
@@ -51,6 +52,11 @@ const DRAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 const CHAT_RESOLVE_INITIAL_DELAY: Duration = Duration::from_secs(10);
 /// Максимальная задержка попыток определить chat_id (бэк-офф).
 const CHAT_RESOLVE_MAX_DELAY: Duration = Duration::from_secs(300);
+/// Окно свежести автоопределения chat_id (H3): апдейт getUpdates
+/// привязывается, только если его дата в пределах этого окна от старта
+/// демона; старый апдейт (чат третьего лица, написавшего боту, пока демон
+/// был выключен) не привязываем — логируем warn и ждём следующего.
+const CHAT_FRESHNESS_WINDOW: Duration = Duration::from_secs(600);
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
@@ -73,6 +79,13 @@ async fn main() -> Result<()> {
 
     let config = config::Config::load(&config_path)?;
 
+    // Защита от второго экземпляра: лок-файл с PID и путём к конфигу
+    // (пункт 10 ревью; путь к конфигу в локе — item 7 ревью 0.2.0).
+    // Логгер инициализируется ПОСЛЕ захвата лока (F1): иначе два
+    // одновременных старта могли оба сдвинуть архивы ротации лога,
+    // прежде чем один из них отвалится по локу.
+    let instance_lock = acquire_instance_lock(&config_path)?;
+
     // Путь к логу резолвится в рантайме: на unix относительный путь — от
     // per-user каталога состояния (Linux/BSD — XDG, macOS — ~/Library/Application
     // Support; под systemd/launchd каталог запуска непредсказуем), на Windows
@@ -83,10 +96,6 @@ async fn main() -> Result<()> {
         "mailnotify запущен; конфиг: {}",
         config_path.display()
     ));
-
-    // Защита от второго экземпляра: лок-файл с PID и путём к конфигу
-    // (пункт 10 ревью; путь к конфигу в локе — item 7 ревью 0.2.0).
-    let instance_lock = acquire_instance_lock(&config_path)?;
 
     let sender_filter = filter::SenderFilter::new(&config.filter.senders, config.filter.mode);
     match sender_filter.mode() {
@@ -112,9 +121,18 @@ async fn main() -> Result<()> {
 
     // Персистентное состояние чтения (last_uid/uidvalidity) — переживает
     // перезапуски: письма, пришедшие пока демон был выключен, не теряются.
-    let state = Arc::new(state::StateStore::load(state::resolve_path(
+    // Битый файл не игнорируем молча: логируем warn и начинаем с пустого
+    // состояния (R2).
+    let (store, corrupt) = state::StateStore::load(state::resolve_path(
         &config.settings.state_file,
-    )));
+    ));
+    if corrupt {
+        logging::warn(
+            "файл состояния не распарсился — начинаем с пустого состояния \
+             (прогресс чтения с прежнего файла потерян)",
+        );
+    }
+    let state = Arc::new(store);
 
     // Раскрываем ящики по папкам: по воркера на каждую папку.
     let mut mailboxes = Vec::new();
@@ -189,10 +207,14 @@ async fn main() -> Result<()> {
             }
         },
     };
+    // H3: граница свежести апдейтов для автоопределения chat_id — «старт
+    // демона минус окно»; апдейты старше не привязываем (см. resolve_chat_id).
+    let chat_freshness_before = std::time::SystemTime::now() - CHAT_FRESHNESS_WINDOW;
     let send_task = tokio::spawn(run_send_loop(
         rx,
         telegram,
         chat_id,
+        chat_freshness_before,
         Arc::clone(&state),
         Arc::clone(&shutdown),
     ));
@@ -457,13 +479,21 @@ fn home_dir() -> Option<PathBuf> {
     absolute_env_dir("HOME")
 }
 
+/// Сколько раз перечитать пустой лок-файл, прежде чем считать его
+/// устаревшим (R3: между create_new и записью PID другой экземпляр держит
+/// лок пустым — это «занимается», а не «устарел»).
+const LOCK_EMPTY_RETRIES: u32 = 5;
+/// Пауза между перечитываниями пустого лок-файла (R3).
+const LOCK_EMPTY_RETRY_DELAY: Duration = Duration::from_millis(200);
+
 /// Заблокировать запуск второго экземпляра демона: лок-файл с PID и путём
 /// к конфигу.
 ///
 /// Файл создаётся атомарно (create_new). Если файл занят и процесс жив — это
 /// второй экземпляр (понятная ошибка, код 2; в сообщении — путь к конфигу
 /// занятого экземпляра, item 7 ревью 0.2.0). Если процесс мёртв (устаревший
-/// лок после сбоя) — захватываем файл.
+/// лок после сбоя) — захватываем файл. Пустой файл (PID ещё не записан) —
+/// короткий цикл ретраев, а не немедленный захват (R3).
 pub(crate) fn acquire_instance_lock(config_path: &Path) -> Result<InstanceLock> {
     let path = instance_lock_path();
     // Каталог лока может ещё не существовать (фолбэки: ~/.cache/mailnotify
@@ -493,6 +523,8 @@ pub(crate) fn acquire_instance_lock(config_path: &Path) -> Result<InstanceLock> 
             }
         }
     }
+    // Счётчик перечитываний пустого лок-файла (R3).
+    let mut empty_lock_retries = 0u32;
     loop {
         match std::fs::OpenOptions::new()
             .write(true)
@@ -511,8 +543,8 @@ pub(crate) fn acquire_instance_lock(config_path: &Path) -> Result<InstanceLock> 
                 return Ok(InstanceLock { path });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Some(pid) = read_lock_pid(&path) {
-                    if process_alive(pid) {
+                match read_lock_pid(&path) {
+                    Some(pid) if process_alive(pid) => {
                         // Показываем конфигу занятого экземпляра: если юзер
                         // запустил второй демон с другим конфигом, сообщение
                         // объясняет, почему запуск заблокирован (item 7).
@@ -528,9 +560,23 @@ pub(crate) fn acquire_instance_lock(config_path: &Path) -> Result<InstanceLock> 
                         ));
                         std::process::exit(2);
                     }
+                    // Процесс мёртв — устаревший лок; захватываем.
+                    Some(_) => {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    // PID не прочитан: файл пуст — другой экземпляр между
+                    // create_new и записью PID. Это «занимается», а не
+                    // «устарел» (R3): ждём короткими ретраями.
+                    None if empty_lock_retries < LOCK_EMPTY_RETRIES => {
+                        empty_lock_retries += 1;
+                        std::thread::sleep(LOCK_EMPTY_RETRY_DELAY);
+                    }
+                    // Ждали — файл так и пуст: писавший экземпляр, вероятно,
+                    // умер до записи PID; считаем лок устаревшим.
+                    None => {
+                        let _ = std::fs::remove_file(&path);
+                    }
                 }
-                // Лок устарел (процесс мёртв или PID непрочитаем) — захватываем.
-                let _ = std::fs::remove_file(&path);
             }
             Err(error) => {
                 logging::error(&format!(
@@ -636,13 +682,23 @@ fn read_lock_config(path: &Path) -> Option<String> {
 /// Жив ли процесс с данным PID.
 #[cfg(windows)]
 fn process_alive(pid: u32) -> bool {
-    // tasklist есть в любой Windows; сообщение «нет подходящих задач» не
-    // содержит цифр, поэтому поиск PID в выводе надёжен вне зависимости от локали.
+    // tasklist есть в любой Windows. Точное сравнение (S2): парсим вторую
+    // колонку вывода (PID — после имени образа) и сравниваем число;
+    // подстрочный поиск матчил бы, например, 1234 на «123».
     match std::process::Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])
         .output()
     {
-        Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()),
+        Ok(out) => String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+            // Имя образа может содержать пробелы («Google Chrome.exe
+            // 1234 …»), поэтому позиция PID-колонки не фиксирована:
+            // ищем ПЕРВУЮ числовую колонку строки — это PID (имя образа
+            // с числом без расширения не бывает; Session#/Mem идут
+            // после PID, а Mem ещё и с разделителями тысяч) (F2).
+            line.split_whitespace()
+                .find_map(|token| token.parse::<u32>().ok())
+                .is_some_and(|found| found == pid)
+        }),
         // Не смогли проверить — считаем живым (консервативно, не отберём лок).
         Err(_) => true,
     }
@@ -692,7 +748,9 @@ pub(crate) fn set_owner_only(path: &Path) -> Result<()> {
     })
 }
 
-/// См. #[cfg(unix)]-версию.
+/// См. #[cfg(unix)]-версию. На Windows — no-op (S7): каталог данных демона
+/// per-user (temp/рядом с exe), ACL наследуется от каталога-родителя;
+/// выставлять «только владелец» без отдельного кода ACL нечем.
 #[cfg(not(unix))]
 pub(crate) fn set_owner_only(_path: &Path) -> Result<()> {
     Ok(())
@@ -717,11 +775,12 @@ async fn resolve_chat_id_step(
     telegram: &telegram::TelegramClient,
     state: &state::StateStore,
     chat_id: &mut Option<i64>,
+    chat_freshness_before: std::time::SystemTime,
     chat_delay: &mut Duration,
     next_chat_attempt: &mut tokio::time::Instant,
     conflict_warned: &mut bool,
 ) {
-    match telegram.resolve_chat_id().await {
+    match telegram.resolve_chat_id(chat_freshness_before).await {
         Ok((id, _chat_type, sender)) => {
             *chat_id = Some(id);
             // Сохраняем определённый chat_id в state: при следующих запусках
@@ -777,6 +836,7 @@ async fn run_send_loop(
     mut rx: tokio::sync::mpsc::Receiver<MailEvent>,
     telegram: telegram::TelegramClient,
     mut chat_id: Option<i64>,
+    chat_freshness_before: std::time::SystemTime,
     state: Arc<state::StateStore>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -815,7 +875,7 @@ async fn run_send_loop(
                         if chat_id.is_none()
                             && tokio::time::Instant::now() >= next_chat_attempt
                         {
-                            resolve_chat_id_step(&telegram, &state, &mut chat_id, &mut chat_delay, &mut next_chat_attempt, &mut conflict_warned).await;
+                            resolve_chat_id_step(&telegram, &state, &mut chat_id, chat_freshness_before, &mut chat_delay, &mut next_chat_attempt, &mut conflict_warned).await;
                         }
                         send_notification(&telegram, chat_id, event).await;
                     }
@@ -827,36 +887,32 @@ async fn run_send_loop(
             }
             // Периодические попытки определить chat_id, пока он не определён.
             _ = tokio::time::sleep_until(next_chat_attempt), if chat_id.is_none() => {
-                resolve_chat_id_step(&telegram, &state, &mut chat_id, &mut chat_delay, &mut next_chat_attempt, &mut conflict_warned).await;
+                resolve_chat_id_step(&telegram, &state, &mut chat_id, chat_freshness_before, &mut chat_delay, &mut next_chat_attempt, &mut conflict_warned).await;
             }
         }
     }
 }
 
 /// Отправить уведомление о новом письме; чат может быть ещё не определён.
-/// Отправка обёрнута в общий таймаут [`NOTIFICATION_TIMEOUT`].
+/// Бюджет отправки — общий дедлайн [`NOTIFICATION_TIMEOUT`], передаваемый
+/// в send_message (R7): она выходит по нему сама, внешний таймаут не нужен.
 async fn send_notification(telegram: &telegram::TelegramClient, chat_id: Option<i64>, event: MailEvent) {
     match chat_id {
         Some(id) => {
             let text = notify::format_notification(&event);
-            let outcome =
-                tokio::time::timeout(NOTIFICATION_TIMEOUT, telegram.send_message(id, &text)).await;
-            match outcome {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+            let deadline = tokio::time::Instant::now() + NOTIFICATION_TIMEOUT;
+            match telegram.send_message(id, &text, deadline).await {
+                Ok(()) => {}
+                Err(error) => {
                     // Ошибка одного уведомления не роняет демон; send_message
-                    // уже сделал отведённые попытки. Письмо остаётся непрочитанным
-                    // на сервере IMAP — в почтовом клиенте оно будет видно.
+                    // уже сделал отведённые попытки (или вышел по дедлайну).
+                    // Письмо остаётся непрочитанным на сервере IMAP — в
+                    // почтовом клиенте оно будет видно.
                     logging::error(&format!(
                         "не удалось отправить уведомление (письмо останется непрочитанным \
                          на сервере): {}",
                         telegram.hide_secret(&format!("{error:#}"))
                     ));
-                }
-                Err(_) => {
-                    logging::error(
-                        "таймаут отправки уведомления (письмо останется непрочитанным на сервере)",
-                    );
                 }
             }
         }
@@ -896,11 +952,42 @@ pub(crate) mod logging {
     use std::{
         fs::{File, OpenOptions},
         io::Write,
-        path::Path,
+        path::{Path, PathBuf},
         sync::{Mutex, OnceLock},
     };
 
     static LOGGER: OnceLock<Mutex<Option<Inner>>> = OnceLock::new();
+
+    /// Порог ротации файла лога: при достижении сдвигаем лог в архивы
+    /// (лог → лог.1 → лог.2; хранится не больше двух архивов) и начинаем
+    /// новый файл (S6).
+    const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+    /// Путь архива лога с номером `index` (лог.1, лог.2).
+    fn log_archive_path(path: &Path, index: u32) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{index}"));
+        PathBuf::from(name)
+    }
+
+    /// Ротация лога по размеру (S6): если файл не меньше порога — сдвигаем
+    /// архивы (лог.2 ← лог.1, лог.1 ← лог) и открываем новый пустой лог.
+    /// Вызывается при инициализации логгера; ошибки — best effort.
+    ///
+    /// Принятое ограничение (F6): ротация только при открытии (старте
+    /// демона) — на Windows переименовать открытый файл нельзя, поэтому
+    /// долгоживущий демон может раздуть лог выше порога до рестарта.
+    fn rotate_log_if_large(path: &Path) {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return;
+        };
+        if metadata.len() < LOG_ROTATE_BYTES {
+            return;
+        }
+        let _ = std::fs::remove_file(log_archive_path(path, 2));
+        let _ = std::fs::rename(log_archive_path(path, 1), log_archive_path(path, 2));
+        let _ = std::fs::rename(path, log_archive_path(path, 1));
+    }
 
     struct Inner {
         file: Option<File>,
@@ -923,7 +1010,23 @@ pub(crate) mod logging {
             // stdout).
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 let _ = std::fs::create_dir_all(parent);
+                // H2: каталог лога — тот же per-user каталог состояния;
+                // выставляем 0700 на unix (create_dir_all даёт 0755 по
+                // umask). На Windows права наследуются. «.» не трогаем.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if parent != Path::new(".") {
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
             }
+            // Ротация по размеру перед открытием (S6): старый лог уходит в
+            // архивы, новый файл начинается пустым.
+            rotate_log_if_large(path);
             match OpenOptions::new().create(true).append(true).open(path) {
                 Ok(mut file) => {
                     // BOM нового файла — только для Windows (PowerShell 5.1);
@@ -1129,6 +1232,43 @@ pub(crate) mod logging {
         fn logging_before_init_does_not_panic() {
             // До init() сообщения должны просто печататься в stdout.
             super::info("до инициализации");
+        }
+
+        #[test]
+        fn rotate_log_if_large_shifts_archives() {
+            // F6: при размере выше порога ротация сдвигает архивы
+            // (лог.2 ← старый лог.1, лог.1 ← лог); исходный файл
+            // перемещается, новый лог пересоздаст OpenOptions при
+            // инициализации. Мелкий лог не ротируется.
+            let dir = std::env::temp_dir().join(format!(
+                "mailnotify-rotate-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("mailnotify.log");
+            let first = log_archive_path(&path, 1);
+            let second = log_archive_path(&path, 2);
+            for file in [&path, &first, &second] {
+                let _ = std::fs::remove_file(file);
+            }
+            // Старый архив лог.1 и лог больше порога ротации.
+            std::fs::write(&first, b"old archive").unwrap();
+            let big = vec![b'x'; LOG_ROTATE_BYTES as usize + 1];
+            std::fs::write(&path, &big).unwrap();
+            rotate_log_if_large(&path);
+            assert!(first.exists(), "лог.1 должен появиться");
+            assert!(second.exists(), "лог.2 должен получить старый лог.1");
+            assert!(!path.exists(), "исходный лог перемещён в лог.1");
+            assert_eq!(std::fs::read(&first).unwrap(), big);
+            assert_eq!(std::fs::read(&second).unwrap(), b"old archive");
+            // Мелкий лог не ротируется.
+            std::fs::write(&path, b"small").unwrap();
+            rotate_log_if_large(&path);
+            assert!(path.exists(), "мелкий лог не должен ротироваться");
+            for file in [&path, &first, &second] {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

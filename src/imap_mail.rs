@@ -224,6 +224,12 @@ fn run_session(
 ) -> Result<()> {
     let mailbox_name = display_name(cfg);
 
+    // S4 (принятое ограничение): у imap 3.0 нет таймаута TCP-connect —
+    // «чёрная дыра» (сервер, принимающий соединения без ответа) блокирует
+    // воркер до дефолтного таймаута ОС (~2 мин). Это задержка
+    // переподключения, а не вечная блокировка (воркер переподключается с
+    // reconnect_delay_secs); обёртка с таймаутом потребовала бы
+    // пред-подключения отдельным сокетом (двойное соединение) — не стоит оно того.
     let client = imap::ClientBuilder::new(&cfg.host, cfg.port)
         .connect()
         .with_context(|| format!("не удалось подключиться к {}:{}", cfg.host, cfg.port))?;
@@ -478,8 +484,12 @@ fn fetch_preview(
     uid: u32,
     preview_chars: usize,
 ) -> Result<MailPreview> {
-    // Пробуем частичный фетч.
-    let partial = fetch_message_partial(session, uid).ok();
+    // Пробуем частичный фетч. Пустой raw при непустом письме считаем
+    // неудачей частичного фетча (R8): иначе тело письма терялось бы, а
+    // полный фетч-фолбэк не срабатывал бы.
+    let partial = fetch_message_partial(session, uid)
+        .ok()
+        .filter(|raw| !raw.is_empty());
     let (raw, mut preview) = match partial {
         Some(raw) => {
             let preview = render::extract(&raw, preview_chars);

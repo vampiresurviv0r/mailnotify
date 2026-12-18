@@ -294,6 +294,8 @@ impl Wizard {
                     return None; // пусто → дефолтный 993
                 }
                 match port.parse::<u16>() {
+                    // 0 — не валидный порт (R5): в конфиг такой не пишем.
+                    Ok(0) => Some(t(ru, "Порт не может быть 0", "Port cannot be 0")),
                     Ok(_) => None,
                     Err(_) => Some(t(ru, "Порт — число", "Port must be a number")),
                 }
@@ -328,7 +330,14 @@ impl Wizard {
         let port = if self.port.trim().is_empty() {
             993
         } else {
-            self.port.trim().parse().unwrap_or(993)
+            // 0 невалиден (validate_step отклоняет), но answers() может
+            // вызываться и без валидации — страхуемся дефолтом (R5).
+            self.port
+                .trim()
+                .parse()
+                .ok()
+                .filter(|port| *port != 0)
+                .unwrap_or(993)
         };
         let addresses = self
             .addresses
@@ -382,13 +391,26 @@ pub fn run(config_path: &Path) -> Result<()> {
 
     let result = event_loop(&mut terminal);
 
-    // Восстановление терминала — на всех путях (в т.ч. при ошибке).
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    // Восстановление терминала — на всех путях (в т.ч. при ошибке): оба
+    // режима снимаем НЕЗАВИСИМО друг от друга (R10) — иначе при ошибке
+    // disable_raw_mode терминал залипал бы в alternate screen. Ошибки
+    // суммируем и печатаем после записи конфига.
+    let mut restore_errors: Vec<String> = Vec::new();
+    if let Err(err) = disable_raw_mode() {
+        restore_errors.push(format!("не удалось выключить raw-режим: {err}"));
+    }
+    if let Err(err) = execute!(terminal.backend_mut(), LeaveAlternateScreen) {
+        restore_errors.push(format!("не удалось выйти из alternate screen: {err}"));
+    }
+    if let Err(err) = terminal.show_cursor() {
+        restore_errors.push(format!("не удалось показать курсор: {err}"));
+    }
 
     let answers = result?;
     write_config(config_path, &answers)?;
+    if !restore_errors.is_empty() {
+        eprintln!("предупреждение: {}", restore_errors.join("; "));
+    }
     Ok(())
 }
 
@@ -728,6 +750,19 @@ fn write_config(config_path: &Path, answers: &Answers) -> Result<()> {
                 parent.display()
             )
         })?;
+        // H2: каталог конфига per-user — выставляем 0700 на unix
+        // (create_dir_all даёт 0755 по umask). На Windows права
+        // наследуются от каталога. «.» не трогаем — это cwd.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if parent != Path::new(".") {
+                let _ = std::fs::set_permissions(
+                    parent,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+        }
     }
     let mut toml = String::new();
     toml.push_str("# Конфигурация mailnotify, создана онбордингом.\n");
@@ -840,6 +875,11 @@ fn toml_string(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // Прочие control-символы (< 0x20) ломают TOML — экранируем
+            // как \uXXXX (TOML это поддерживает) (R6).
+            other if (other as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04X}", other as u32));
+            }
             other => out.push(other),
         }
     }

@@ -3,6 +3,8 @@
 //! Правила для записей filter.senders:
 //! - запись с «@» (или разборная как адрес, напр. «Иван <addr@x.ru>») —
 //!   точное совпадение адреса из заголовка From (без учёта регистра);
+//! - запись со списком адресов через запятую («a@x.ru, b@y.ru») — каждое
+//!   имя становится отдельным точным правилом (R4);
 //! - иначе — подстрока во всём заголовке From (имя или адрес, без учёта регистра).
 //!
 //! Режим (filter.mode):
@@ -37,10 +39,26 @@ impl SenderFilter {
                 continue;
             }
             if trimmed.contains('@') {
-                // Пытаемся разобрать как адрес: «Иван <addr@x.ru>» должно
-                // давать точное совпадение по addr, а не по всей строке.
-                let addr = parse_single_addr(trimmed).unwrap_or_else(|| trimmed.to_string());
-                exact.push(addr.to_lowercase());
+                // Запись может быть списком адресов через запятую
+                // («a@x.ru, b@y.ru»): каждое имя — отдельное точное правило
+                // (R4), иначе весь список становился бы бессмысленной точной
+                // строкой. Одиночная запись («Иван <addr@x.ru>») — частный
+                // случай списка из одного элемента: разбирается как адрес,
+                // а не как вся строка.
+                for part in trimmed.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    if part.contains('@') {
+                        let addr = parse_single_addr(part).unwrap_or_else(|| part.to_string());
+                        exact.push(addr.to_lowercase());
+                    } else {
+                        // Часть списка без «@» — подстрочное правило (F4):
+                        // точным она не матчилась бы и молча терялась бы.
+                        substrings.push(part.to_lowercase());
+                    }
+                }
             } else {
                 substrings.push(trimmed.to_lowercase());
             }

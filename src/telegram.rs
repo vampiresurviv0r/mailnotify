@@ -1,7 +1,7 @@
 //! Клиент Telegram Bot API: sendMessage с ретраями и автоопределение chat_id
 //! через getUpdates.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{json, Value};
@@ -184,9 +184,19 @@ impl TelegramClient {
     /// попыток (пункт 10 ревью): лимит Telegram мог не сняться за базовый
     /// бюджет. При 400 (и прочих ошибках без шанса на успех) — ошибка сразу.
     ///
+    /// `deadline` — общий бюджет отправки (R7): попытки и задержки не
+    /// выходят за него, а выполняющийся запрос обрезается остатком бюджета
+    /// (раньше внешний таймаут в main.rs обрывал отправку посреди ретраев —
+    /// внутренний худший случай был больше внешнего бюджета).
+    ///
     /// Если все попытки исчерпаны, вызывающая сторона логирует потерю
     /// уведомления: письмо остаётся непрочитанным на сервере IMAP.
-    pub async fn send_message(&self, chat_id: i64, text: &str) -> Result<()> {
+    pub async fn send_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
         let body = json!({
             "chat_id": chat_id,
             "text": text,
@@ -199,8 +209,9 @@ impl TelegramClient {
         for attempt in 0..max_attempts {
             if attempt > 0 {
                 // Задержка перед повтором: для 429 — retry_after из ответа
-                // Telegram (с капом, чтобы уложиться в общий таймаут
+                // Telegram (с капом, чтобы уложиться в общий дедлайн
                 // отправки), иначе стандартный бэк-офф (2 секунды, затем 5).
+                // Задержку не растягиваем за дедлайн (R7).
                 let delay = match &last_error {
                     Some(CallError::Api {
                         retry_after: Some(secs),
@@ -208,11 +219,22 @@ impl TelegramClient {
                     }) => Duration::from_secs((*secs).min(RETRY_AFTER_CAP_SECS)),
                     _ => SEND_RETRY_DELAYS[(attempt - 1).min(SEND_RETRY_DELAYS.len() - 1)],
                 };
-                tokio::time::sleep(delay).await;
+                let remaining = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .unwrap_or(Duration::ZERO);
+                tokio::time::sleep(delay.min(remaining)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
             }
-            match self.call("sendMessage", body.clone()).await {
-                Ok(_) => return Ok(()),
-                Err(error) => {
+            // Запрос обрезаем остатком дедлайна: он не может выйти за бюджет
+            // (R7).
+            let remaining = deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .unwrap_or(Duration::ZERO);
+            match tokio::time::timeout(remaining, self.call("sendMessage", body.clone())).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error)) => {
                     if !error.retryable() {
                         return Err(error.into());
                     }
@@ -225,32 +247,88 @@ impl TelegramClient {
                         break;
                     }
                 }
+                // Дедлайн исчерпан во время запроса — это конец бюджета (R7).
+                Err(_) => {
+                    last_error = Some(CallError::Transport(anyhow!(
+                        "дедлайн отправки уведомления исчерпан"
+                    )));
+                    break;
+                }
             }
         }
-        Err(last_error
-            .expect("цикл выполняется хотя бы одну итерацию")
-            .into())
+        match last_error {
+            Some(error) => Err(error.into()),
+            // Дедлайн исчерпан до первой попытки — ошибка, а не паника.
+            None => Err(anyhow!("дедлайн отправки уведомления исчерпан")),
+        }
     }
 
     /// Определить chat_id через getUpdates: чат последнего входящего сообщения.
+    ///
+    /// `not_before` — граница свежести (H3): рассматриваются только апдейты,
+    /// у которых дата сообщения не раньше этого момента. Старый апдейт (чат
+    /// третьего лица, написавшего боту, пока демон был выключен) не
+    /// привязываем — вызывающая сторона логирует ошибку и повторяет с
+    /// бэк-оффом.
     ///
     /// Возвращает id чата, его тип (private/group/channel/…) и читаемый
     /// идентификатор отправителя последнего private-чата
     /// (message.from.username или first_name) — для предупреждения при
     /// привязке (чтобы владелец заметил, если боту написал чужой человек).
-    /// Если у бота ещё нет входящих сообщений — ошибка; вызывающая сторона
+    /// Если свежих входящих сообщений нет — ошибка; вызывающая сторона
     /// повторяет попытку с бэк-оффом.
     ///
     /// Внимание: если у бота установлен webhook или getUpdates опрашивает
     /// другой клиент, API вернёт 409 Conflict — рекомендуется задавать
     /// chat_id явно в конфиге (см. README).
-    pub async fn resolve_chat_id(&self) -> Result<(i64, String, Option<String>)> {
+    pub async fn resolve_chat_id(
+        &self,
+        not_before: SystemTime,
+    ) -> Result<(i64, String, Option<String>)> {
         let result = self.call("getUpdates", json!({})).await?;
-        let (id, chat_type) = extract_last_chat(&result)
-            .ok_or_else(|| anyhow!("у бота ещё нет входящих сообщений"))?;
-        let sender = extract_last_sender_label(&result);
+        // H3: свежесть — только апдейты в окне от старта демона; апдейты
+        // без поля date отбрасываются (свежесть не подтвердить).
+        let not_before_unix = not_before
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|secs| secs.as_secs() as i64)
+            .unwrap_or_default();
+        let fresh = filter_fresh_updates(&result, not_before_unix);
+        let (id, chat_type) = extract_last_chat(&fresh).ok_or_else(|| {
+            let had_updates = result.as_array().map(|updates| !updates.is_empty()).unwrap_or(false);
+            if had_updates {
+                anyhow!("свежих входящих сообщений нет (все старше окна привязки)")
+            } else {
+                anyhow!("у бота ещё нет входящих сообщений")
+            }
+        })?;
+        let sender = extract_last_sender_label(&fresh);
         Ok((id, chat_type, sender))
     }
+}
+
+/// Отфильтровать апдейты getUpdates по свежести (H3): оставить только те,
+/// у которых message/edited_message.date >= not_before_unix. Апдейты без
+/// поля date отбрасываются (свежесть не подтвердить).
+fn filter_fresh_updates(result: &Value, not_before_unix: i64) -> Value {
+    let Some(updates) = result.as_array() else {
+        return Value::Array(Vec::new());
+    };
+    let fresh = updates
+        .iter()
+        .filter(|update| {
+            ["message", "edited_message"]
+                .iter()
+                .filter_map(|field| update.get(field))
+                .any(|message| {
+                    message
+                        .get("date")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|date| date >= not_before_unix)
+                })
+        })
+        .cloned()
+        .collect();
+    Value::Array(fresh)
 }
 
 /// Извлечь id и тип чата последнего апдейта с чатом из ответа getUpdates.
@@ -799,7 +877,8 @@ mod tests {
         let body = r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":0}}"#;
         let (base, counter) = mock_bot_api_seq(vec![(429, body.to_string())]);
         let client = test_client(base);
-        let result = client.send_message(1, "text").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        let result = client.send_message(1, "text", deadline).await;
         assert!(result.is_err());
         assert_eq!(
             counter.load(Ordering::SeqCst),
@@ -814,7 +893,8 @@ mod tests {
         let body = r#"{"ok":false,"error_code":400,"description":"Bad Request"}"#;
         let (base, counter) = mock_bot_api_seq(vec![(400, body.to_string())]);
         let client = test_client(base);
-        let result = client.send_message(1, "text").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        let result = client.send_message(1, "text", deadline).await;
         assert!(result.is_err());
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
@@ -833,8 +913,9 @@ mod tests {
         ];
         let (base, counter) = mock_bot_api_seq(responses);
         let client = test_client(base);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         let start = std::time::Instant::now();
-        assert!(client.send_message(1, "text").await.is_ok());
+        assert!(client.send_message(1, "text", deadline).await.is_ok());
         let elapsed = start.elapsed();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
         assert!(
@@ -859,8 +940,9 @@ mod tests {
         ];
         let (base, counter) = mock_bot_api_seq(responses);
         let client = test_client(base);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         let start = std::time::Instant::now();
-        assert!(client.send_message(1, "text").await.is_ok());
+        assert!(client.send_message(1, "text", deadline).await.is_ok());
         let elapsed = start.elapsed();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
         assert!(

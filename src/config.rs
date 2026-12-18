@@ -1,6 +1,9 @@
 //! Загрузка и проверка конфигурации демона из config.toml.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    path::{Component, Path},
+};
 
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -35,11 +38,44 @@ impl std::fmt::Debug for Config {
     }
 }
 
+/// Секрет из конфига (пароль приложения, токен бота). Значение не
+/// раскрывается через `{:?}` — Debug маскирует, чтобы случайная печать
+/// структуры в лог не утекла секретом (H4). Deref до `str` позволяет
+/// передавать секрет в API без явного вызова.
+#[derive(Clone, Deserialize)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Значение секрета как `&str`.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Secret {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Secret {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramConfig {
     /// Токен бота, выданный @BotFather.
-    pub bot_token: String,
+    pub bot_token: Secret,
     /// Чат для уведомлений.
     ///
     /// Может отсутствовать или быть пустым — тогда chat_id определяется
@@ -145,7 +181,7 @@ pub struct MailboxConfig {
     /// Полный email-адрес (логин).
     pub username: String,
     /// «Пароль приложения» почтового провайдера (НЕ основной пароль).
-    pub password: String,
+    pub password: Secret,
     /// Папки для наблюдения: строка («INBOX») или массив строк.
     /// По умолчанию — только INBOX. Дубликаты отбрасываются.
     #[serde(default = "default_folders", deserialize_with = "deserialize_folders")]
@@ -220,16 +256,32 @@ where
 /// Ящик с разрешёнными хостом и портом (готов к подключению).
 /// Один экземпляр — одна папка (при нескольких папках resolve()
 /// возвращает по экземпляру на каждую).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedMailbox {
     pub name: String,
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub password: String,
+    pub password: Secret,
     pub folder: String,
     /// Пресет провайдера (Custom, если не задан) — для предупреждений.
     pub provider: Provider,
+}
+
+/// Debug без секрета: пароль маскируется (S1), логин — тоже (адрес
+/// владельца — PII; в логах он и так печатается явно, но не через {:?}).
+impl std::fmt::Debug for ResolvedMailbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedMailbox")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &"***")
+            .field("password", &self.password)
+            .field("folder", &self.folder)
+            .field("provider", &self.provider)
+            .finish()
+    }
 }
 
 impl MailboxConfig {
@@ -396,13 +448,18 @@ impl Config {
         let mut keys = HashSet::new();
         for mailbox in &self.mailboxes {
             for (field, value) in [
-                ("name", &mailbox.name),
-                ("username", &mailbox.username),
-                ("password", &mailbox.password),
+                ("name", mailbox.name.as_str()),
+                ("username", mailbox.username.as_str()),
+                ("password", mailbox.password.expose()),
             ] {
                 if value.trim().is_empty() {
                     bail!("пустое поле \"{field}\" в ящиках");
                 }
+            }
+            // Порт 0 невалиден: онбординг отклоняет его в validate_step,
+            // но рукописный конфиг проверяется только здесь (F3).
+            if mailbox.port == Some(0) {
+                bail!("ящик \"{}\": port не может быть 0", mailbox.name);
             }
             if !names.insert(mailbox.name.as_str()) {
                 bail!("дублирующееся имя ящика \"{}\"", mailbox.name);
@@ -445,6 +502,20 @@ impl Config {
         }
         if self.settings.state_file.trim().is_empty() {
             bail!("settings.state_file пуст: укажите путь к файлу состояния");
+        }
+        // S8: компонента «..» может вывести лог/state за per-user каталог
+        // (unix-ветка resolve_data_path резолвит относительный путь от
+        // каталога состояния) — отклоняем в относительных и абсолютных путях.
+        for (field, value) in [
+            ("settings.log_file", self.settings.log_file.trim()),
+            ("settings.state_file", self.settings.state_file.trim()),
+        ] {
+            if Path::new(value)
+                .components()
+                .any(|component| component == Component::ParentDir)
+            {
+                bail!("{field} не должен содержать компоненту «..»");
+            }
         }
         if self.filter.senders.iter().any(|sender| sender.trim().is_empty()) {
             bail!("filter.senders содержит пустую запись");

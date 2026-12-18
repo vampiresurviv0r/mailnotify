@@ -55,9 +55,13 @@ pub fn extract(raw: &[u8], preview_chars: usize) -> MailPreview {
         } else {
             text
         };
+        // R9: вычленяем заголовок From из сырых байтов до разбора — иначе
+        // from_raw пустел и точные правила whitelist не сматчивались бы.
+        let from_raw = raw_from_header(raw).unwrap_or_default();
+        let from_display = sanitize_field(&format_sender(&from_raw), MAX_FROM_LEN);
         return MailPreview {
-            from_raw: String::new(),
-            from_display: UNKNOWN_SENDER.to_string(),
+            from_raw,
+            from_display,
             subject: NO_SUBJECT.to_string(),
             preview: truncate_preview(&text, preview_chars),
             parsed: false,
@@ -88,6 +92,32 @@ pub fn extract(raw: &[u8], preview_chars: usize) -> MailPreview {
         parsed: true,
         structure_complete: mime_structure_complete(raw, &msg),
     }
+}
+
+/// Вычленить значение заголовка From из сырых байтов ДО разбора MIME
+/// (запасной путь при непарсящемся письме, R9). Ищем строку, начинающуюся
+/// с «From:» (имя заголовка нечувствительно к регистру, RFC 5322), в
+/// заголовочной части — до первой пустой строки. Свёрнутые строки-продолжения
+/// не разворачиваем: для фильтра достаточно первой строки значения.
+fn raw_from_header(raw: &[u8]) -> Option<String> {
+    for line in String::from_utf8_lossy(raw).lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            // Пустая строка — конец заголовочной части, заголовков больше нет.
+            return None;
+        }
+        // get(..5) — срез по границе символа: «From:» — ASCII, но строка
+        // может начинаться с многобайтового символа.
+        if let Some(prefix) = line.get(..5) {
+            if prefix.eq_ignore_ascii_case("From:") {
+                let value = line[5..].trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Уместилась ли MIME-структура письма целиком в переданные данные.

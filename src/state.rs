@@ -11,6 +11,7 @@
 
 use std::{
     collections::HashMap,
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -55,18 +56,29 @@ pub struct StateStore {
 impl StateStore {
     /// Открыть (или создать) хранилище состояния по пути `path`.
     ///
-    /// Если файл отсутствует или повреждён — начинаем с пустого состояния
-    /// (битый файл логируется вызывающей стороной не здесь: модуль намеренно
-    /// не зависит от логера).
-    pub fn load(path: PathBuf) -> StateStore {
+    /// Возвращает (хранилище, признак порчи): если файл отсутствует или
+    /// распарсился — признак false; если файл СУЩЕСТВОВАЛ, но не
+    /// распарсился — true, и вызывающая сторона логирует warn (модуль
+    /// намеренно не зависит от логера).
+    pub fn load(path: PathBuf) -> (StateStore, bool) {
+        let mut corrupt = false;
         let file = std::fs::read_to_string(&path).ok().and_then(|text| {
-            serde_json::from_str::<StateFile>(&text).ok()
+            match serde_json::from_str::<StateFile>(&text) {
+                Ok(file) => Some(file),
+                Err(_) => {
+                    corrupt = true;
+                    None
+                }
+            }
         });
-        StateStore {
-            path,
-            inner: Mutex::new(file.unwrap_or_default()),
-            write_seq: AtomicUsize::new(0),
-        }
+        (
+            StateStore {
+                path,
+                inner: Mutex::new(file.unwrap_or_default()),
+                write_seq: AtomicUsize::new(0),
+            },
+            corrupt,
+        )
     }
 
     /// Ключ ящика для файла состояния: «host:username:folder» (нижний регистр).
@@ -120,31 +132,73 @@ impl StateStore {
 
     /// Сериализовать текущее состояние и атомарно записать его на диск.
     ///
-    /// Ошибки игнорируются (best effort). Временный файл уникальный (PID +
-    /// счётчик записей) — параллельные IMAP-воркеры не делят один tmp, общее
-    /// имя дало бы гонку и битый JSON (пункт 3 ревью). На unix выставляем
-    /// права 0600 до rename: файл содержит email владельца в ключах (PII).
+    /// Ошибки игнорируются (best effort). Весь цикл снапшот → запись tmp →
+    /// rename выполняется под ТЕМ ЖЕ мьютексом (R1): иначе при параллельных
+    /// persist_state возможен порядок «снапшот A → снапшот B → rename B →
+    /// rename A», и на диске оставался бы СТАРЫЙ снапшот. Временный файл
+    /// уникальный (PID + счётчик записей) — параллельные IMAP-воркеры не
+    /// делят один tmp. На unix tmp создаётся с режимом 0600 ЕЩЁ ДО записи:
+    /// файл содержит email владельца в ключах (PII), а fs::write по umask
+    /// дал бы окно читаемости до chmod (F5). Данные синхронизируются на
+    /// диск ПЕРЕД rename (H5); при провале записи или rename tmp
+    /// удаляется (S5/F5).
     fn flush(&self) {
-        let snapshot = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            serde_json::to_vec_pretty(&*guard).ok()
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(bytes) = serde_json::to_vec_pretty(&*guard) else {
+            return;
         };
-        if let Some(bytes) = snapshot {
-            let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
-            let tmp = tmp_path_for(&self.path, seq);
-            // Каталог state-файла может ещё не существовать (дефолт на unix —
-            // per-user каталог состояния: Linux/BSD — XDG, macOS —
-            // ~/Library/Application Support): создаём best effort; если не
-            // выйдет, запись просто не состоится (state и так best effort).
-            if let Some(parent) = tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let _ = std::fs::create_dir_all(parent);
+        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = tmp_path_for(&self.path, seq);
+        // Каталог state-файла может ещё не существовать (дефолт на unix —
+        // per-user каталог состояния: Linux/BSD — XDG, macOS —
+        // ~/Library/Application Support): создаём best effort; если не
+        // выйдет, запись просто не состоится (state и так best effort).
+        if let Some(parent) = tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+            // H2: каталог состояния per-user — выставляем 0700 на unix
+            // (create_dir_all даёт 0755 по umask). На Windows права
+            // наследуются от каталога-родителя. «.» не трогаем — это cwd.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if parent != Path::new(".") {
+                    let _ = std::fs::set_permissions(
+                        parent,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
             }
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                // Права «только владелец» до rename (rename сохраняет inode):
-                // state-файл содержит PII (email владельца в ключах). Best effort.
-                let _ = crate::set_owner_only(&tmp);
-                let _ = std::fs::rename(&tmp, &self.path);
+        }
+        // unix: явный режим 0600 при создании tmp — до записи (F5a).
+        #[cfg(unix)]
+        let opened = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+        };
+        #[cfg(not(unix))]
+        let opened = std::fs::File::create(&tmp);
+        match opened {
+            Ok(mut file) => {
+                if file.write_all(&bytes).is_ok() {
+                    // H5: данные на диск ПЕРЕД rename — иначе после краша
+                    // переименованный файл может оказаться нулевой длины.
+                    let _ = file.sync_all();
+                    // S5: при провале rename удаляем tmp — он содержит PII.
+                    if std::fs::rename(&tmp, &self.path).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else {
+                    // F5b: частично записанный tmp удаляем (как и при
+                    // провале rename) — PII не остаётся на диске.
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
+            Err(_) => {}
         }
     }
 }
@@ -191,14 +245,14 @@ mod tests {
         let path = dir.join(format!("mailnotify-state-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
-            let store = StateStore::load(path.clone());
+            let (store, _) = StateStore::load(path.clone());
             assert_eq!(store.get("k"), None);
             store.set("k", 42, 7);
             assert_eq!(store.get("k"), Some((42, 7)));
         }
         // перечитываем с диска
         {
-            let store = StateStore::load(path.clone());
+            let (store, _) = StateStore::load(path.clone());
             assert_eq!(store.get("k"), Some((42, 7)));
         }
         let _ = std::fs::remove_file(&path);
@@ -212,14 +266,14 @@ mod tests {
         let path = dir.join(format!("mailnotify-state-chat-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
-            let store = StateStore::load(path.clone());
+            let (store, _) = StateStore::load(path.clone());
             assert_eq!(store.get_chat_id(), None);
             store.set_chat_id(7075323281);
             assert_eq!(store.get_chat_id(), Some(7075323281));
         }
         // Перечитываем с диска: chat_id переживает перезапуск.
         {
-            let store = StateStore::load(path.clone());
+            let (store, _) = StateStore::load(path.clone());
             assert_eq!(store.get_chat_id(), Some(7075323281));
         }
         let _ = std::fs::remove_file(&path);
@@ -230,8 +284,10 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("mailnotify-state-corrupt-{}.json", std::process::id()));
         let _ = std::fs::write(&path, b"not json");
-        let store = StateStore::load(path.clone());
+        let (store, corrupt) = StateStore::load(path.clone());
         assert_eq!(store.get("k"), None);
+        // Файл существовал, но не распарсился — признак порчи поднят (R2).
+        assert!(corrupt);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -274,14 +330,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.json");
         {
-            let store = StateStore::load(path.clone());
+            let (store, _) = StateStore::load(path.clone());
             for i in 0..10 {
                 store.set(&format!("box{i}"), i, 100 + i);
             }
             // Перезапись того же ключа — побеждает последняя.
             store.set("box0", 999, 500);
         }
-        let store = StateStore::load(path.clone());
+        let (store, _) = StateStore::load(path.clone());
         for i in 1..10 {
             assert_eq!(store.get(&format!("box{i}")), Some((i, 100 + i)));
         }
@@ -305,7 +361,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.json");
         let _ = std::fs::remove_file(&path);
-        let store = std::sync::Arc::new(StateStore::load(path.clone()));
+        let (store, _) = StateStore::load(path.clone());
+        let store = std::sync::Arc::new(store);
         std::thread::scope(|scope| {
             for t in 0..8 {
                 // Клон Arc на каждый поток: общий StateStore, раздельные
