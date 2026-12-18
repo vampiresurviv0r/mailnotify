@@ -36,7 +36,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Тесты
         run: cargo test --locked
       - name: Сборка
@@ -53,7 +53,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
       # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
@@ -109,7 +109,7 @@ jobs:
           rm -rf "$staging"
 
       - name: Загрузка артефактов
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-tar-gz
           path: mailnotify_*_macos-*.tar.gz
@@ -127,7 +127,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
       # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
@@ -181,7 +181,7 @@ jobs:
           rm -rf "$staging"
 
       - name: Загрузка артефактов
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-arm64
           path: |
@@ -192,8 +192,9 @@ jobs:
   # Linux x86_64 musl по тегу v*: полностью статическая сборка (vendored
   # openssl) в docker-контейнере rust:1.100.1-alpine на раннере ubuntu-latest
   # (нативный arch: host контейнера == таргет-трипл, QEMU не нужен). Образ
-  # запинен ради воспроизводимости (прецедент — пин cargo-deb): alpine 3.25 +
-  # Rust 1.100.1 (>= MSRV 1.88), default-host x86_64-unknown-linux-musl.
+  # запинен по дигесту multi-arch индекса ради воспроизводимости (прецедент —
+  # пин cargo-deb): alpine 3.25 + Rust 1.100.1 (>= MSRV 1.88), default-host
+  # x86_64-unknown-linux-musl. Дигест обновлять вместе с тегом образа.
   # OpenSSL компилируется из исходников (openssl-src) → tar.gz с нулевыми
   # рантайм-зависимостями: работает на любом Linux-дистрибутиве, включая
   # Alpine. Версия OpenSSL обновляется вместе с обновлениями крейта —
@@ -207,7 +208,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
       # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
@@ -235,7 +236,7 @@ jobs:
             -e VERSION="${GITHUB_REF_NAME#v}" \
             -v "$PWD":/workspace \
             -w /workspace \
-            rust:1.100.1-alpine \
+            rust:1.100.1-alpine@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 \
             sh -c '
               set -eu
               apk add --no-cache make perl file
@@ -270,7 +271,7 @@ jobs:
             '
 
       - name: Загрузка артефактов
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-musl-x86_64-tar-gz
           path: mailnotify_*_linux-x86_64-musl.tar.gz
@@ -291,7 +292,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
       # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
@@ -319,7 +320,7 @@ jobs:
             -e VERSION="${GITHUB_REF_NAME#v}" \
             -v "$PWD":/workspace \
             -w /workspace \
-            rust:1.100.1-alpine \
+            rust:1.100.1-alpine@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 \
             sh -c '
               set -eu
               apk add --no-cache make perl file
@@ -354,7 +355,7 @@ jobs:
             '
 
       - name: Загрузка артефактов
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-musl-arm64-tar-gz
           path: mailnotify_*_linux-arm64-musl.tar.gz
@@ -373,7 +374,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Ранний fail (как в release-джобе): тег с версией, не совпадающей с
       # Cargo.toml, дал бы артефакты с неверной версией ещё до падения
@@ -405,7 +406,7 @@ jobs:
           Compress-Archive -Path target/release/mailnotify.exe, README.md, LICENSE, install-autostart.ps1 -DestinationPath "mailnotify_${version}_windows-arm64.zip" -Force
 
       - name: Загрузка артефактов
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-arm64-zip
           path: mailnotify_*_windows-arm64.zip
@@ -421,12 +422,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # macOS tar.gz из джобы macos (файлы — в корень workspace, под glob
       # в массиве assets ниже).
       - name: Загрузка macOS-артефактов
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: macos-tar-gz
 
@@ -434,7 +435,7 @@ jobs:
       # загрузки оба файла — в КОРНЕ workspace, не в target/debian/, под
       # glob'ом в массиве assets ниже).
       - name: Загрузка Linux ARM-артефактов
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-arm64
 
@@ -443,18 +444,18 @@ jobs:
       # конфликтует с glibc-глобами: *_linux-x86_64.tar.gz vs
       # *_linux-x86_64-musl.tar.gz).
       - name: Загрузка Linux musl x86_64-артефактов
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-musl-x86_64-tar-gz
 
       - name: Загрузка Linux musl arm64-артефактов
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-musl-arm64-tar-gz
 
       # Windows arm64 zip из джобы windows-arm.
       - name: Загрузка Windows ARM-артефактов
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows-arm64-zip
 

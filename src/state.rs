@@ -94,10 +94,12 @@ impl StateStore {
 
     /// Сохранить прогресс ящика и сразу записать файл на диск.
     ///
-    /// Ошибки записи намеренно игнорируются: состояние — best effort, его
-    /// отсутствие ведёт к деградации (пропуск писем после перезапуска), но не
-    /// к остановке демона.
-    pub fn set(&self, key: &str, last_uid: u32, uidvalidity: u32) {
+    /// Возвращает признак успеха записи на диск (результат
+    /// [`StateStore::flush`]): ошибки по-прежнему не роняют демон (состояние
+    /// — best effort, его отсутствие ведёт к деградации — пропуск писем после
+    /// перезапуска), но вызывающий может по флагу понять, что запись не
+    /// состоялась и повторить её позже.
+    pub fn set(&self, key: &str, last_uid: u32, uidvalidity: u32) -> bool {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.mailboxes.insert(
@@ -108,7 +110,7 @@ impl StateStore {
                 },
             );
         }
-        self.flush();
+        self.flush()
     }
 
     /// Прочитать сохранённый chat_id (если демон уже определял его ранее).
@@ -141,11 +143,13 @@ impl StateStore {
     /// файл содержит email владельца в ключах (PII), а fs::write по umask
     /// дал бы окно читаемости до chmod (F5). Данные синхронизируются на
     /// диск ПЕРЕД rename (H5); при провале записи или rename tmp
-    /// удаляется (S5/F5).
-    fn flush(&self) {
+    /// удаляется (S5/F5). Возвращает true, если файл записан и переименован
+    /// успешно; false — при любой ошибке (вызывающий по флагу решает,
+    /// повторять ли запись).
+    fn flush(&self) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(bytes) = serde_json::to_vec_pretty(&*guard) else {
-            return;
+            return false;
         };
         let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
         let tmp = tmp_path_for(&self.path, seq);
@@ -191,14 +195,17 @@ impl StateStore {
                     // S5: при провале rename удаляем tmp — он содержит PII.
                     if std::fs::rename(&tmp, &self.path).is_err() {
                         let _ = std::fs::remove_file(&tmp);
+                        return false;
                     }
+                    true
                 } else {
                     // F5b: частично записанный tmp удаляем (как и при
                     // провале rename) — PII не остаётся на диске.
                     let _ = std::fs::remove_file(&tmp);
+                    false
                 }
             }
-            Err(_) => {}
+            Err(_) => false,
         }
     }
 }

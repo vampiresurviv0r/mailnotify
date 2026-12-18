@@ -36,6 +36,12 @@ Type=simple
 ExecStart=/usr/bin/mailnotify
 Restart=on-failure
 RestartSec=10
+# Харденинг: без привилегий после старта, свой /tmp, ФС только для чтения
+# (кроме /usr, /boot, /var — ProtectSystem=full). ProtectHome НЕ ставим:
+# демон читает $HOME/.config и пишет $HOME/.local/state.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
 
 [Install]
 WantedBy=default.target

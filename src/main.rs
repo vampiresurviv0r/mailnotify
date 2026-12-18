@@ -875,7 +875,16 @@ async fn run_send_loop(
                         if chat_id.is_none()
                             && tokio::time::Instant::now() >= next_chat_attempt
                         {
-                            resolve_chat_id_step(&telegram, &state, &mut chat_id, chat_freshness_before, &mut chat_delay, &mut next_chat_attempt, &mut conflict_warned).await;
+                            resolve_chat_id_step(
+                                &telegram,
+                                &state,
+                                &mut chat_id,
+                                chat_freshness_before,
+                                &mut chat_delay,
+                                &mut next_chat_attempt,
+                                &mut conflict_warned,
+                            )
+                            .await;
                         }
                         send_notification(&telegram, chat_id, event).await;
                     }
@@ -887,7 +896,16 @@ async fn run_send_loop(
             }
             // Периодические попытки определить chat_id, пока он не определён.
             _ = tokio::time::sleep_until(next_chat_attempt), if chat_id.is_none() => {
-                resolve_chat_id_step(&telegram, &state, &mut chat_id, chat_freshness_before, &mut chat_delay, &mut next_chat_attempt, &mut conflict_warned).await;
+                resolve_chat_id_step(
+                    &telegram,
+                    &state,
+                    &mut chat_id,
+                    chat_freshness_before,
+                    &mut chat_delay,
+                    &mut next_chat_attempt,
+                    &mut conflict_warned,
+                )
+                .await;
             }
         }
     }
@@ -1027,14 +1045,31 @@ pub(crate) mod logging {
             // Ротация по размеру перед открытием (S6): старый лог уходит в
             // архивы, новый файл начинается пустым.
             rotate_log_if_large(path);
-            match OpenOptions::new().create(true).append(true).open(path) {
+            // unix: режим 0600 при создании лога — ДО записи (окно
+            // читаемости PII при дефолтных 0644 закрыто). На Windows mode не
+            // влияет и не вызывается.
+            #[cfg(unix)]
+            let opened = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(path)
+            };
+            #[cfg(not(unix))]
+            let opened = OpenOptions::new().create(true).append(true).open(path);
+            match opened {
                 Ok(mut file) => {
                     // BOM нового файла — только для Windows (PowerShell 5.1);
                     // на unix BOM не пишем (item 6 ревью 0.2.0).
                     write_utf8_bom_if_empty(&mut file);
                     // Лог содержит PII (отправители/темы писем) — закрываем
-                    // права до «только владелец» (0600 на unix). Best effort:
-                    // ошибку не логируем (логгер ещё не готов), не роняем демон.
+                    // права до «только владелец» (0600 на unix). mode при
+                    // создании покрывает новый файл; set_owner_only — для
+                    // уже существующего лога (например, от версии до 0.7.0).
+                    // Best effort: ошибку не логируем (логгер ещё не готов),
+                    // не роняем демон.
                     let _ = crate::set_owner_only(path);
                     Some(file)
                 }

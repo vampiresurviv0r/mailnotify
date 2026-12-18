@@ -9,7 +9,7 @@
 //! Каждый шаг объясняется на выбранном языке (RU/EN); переход — по Enter.
 
 use std::{
-    io::{stdout, IsTerminal},
+    io::{stdout, IsTerminal, Write},
     path::Path,
     time::Duration,
 };
@@ -841,15 +841,31 @@ fn write_config(config_path: &Path, answers: &Answers) -> Result<()> {
     // любого шага удаляем tmp: не оставляем на диске файл с токеном/паролем
     // при правах 0644 (security-аудит).
     let tmp = config_path.with_extension("toml.tmp");
-    if let Err(err) = std::fs::write(&tmp, &toml) {
+    // unix: явный режим 0600 при создании tmp — ДО записи (тот же приём,
+    // что в state.rs для tmp-state): короткое окно читаемости секрета при
+    // дефолтных 0644 закрыто.
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+    };
+    #[cfg(not(unix))]
+    let opened = std::fs::File::create(&tmp);
+    if let Err(err) = opened.and_then(|mut file| file.write_all(toml.as_bytes())) {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow::anyhow!(
             "не удалось записать временный конфиг {}: {err}",
             tmp.display()
         ));
     }
-    // Права выставляем ДО rename: rename сохраняет inode, и секреты не
-    // успевают лежать открытыми для чтения (на unix дефолт — 0644).
+    // Права выставляем ДО rename: rename сохраняет inode. mode при создании
+    // покрывает новый файл; set_owner_only — подстраховка для остаточного
+    // tmp от прошлой неудачной записи (mode применяется только при создании).
     if let Err(err) = crate::set_owner_only(&tmp) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -885,4 +901,70 @@ fn toml_string(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{toml_string, write_config, Answers, FilterMode};
+
+    fn answers() -> Answers {
+        Answers {
+            filter_mode: FilterMode::Whitelist,
+            bot_token: "123:ABC".to_string(),
+            provider: "mail.ru".to_string(),
+            host: String::new(),
+            port: 993,
+            login: "user@example.com".to_string(),
+            password: "секрет".to_string(),
+            addresses: vec!["friend@example.com".to_string()],
+        }
+    }
+
+    #[test]
+    fn toml_string_escapes_quotes_backslash_and_newlines() {
+        assert_eq!(toml_string("plain"), "\"plain\"");
+        assert_eq!(toml_string("a\"b"), "\"a\\\"b\"");
+        assert_eq!(toml_string("a\\b"), "\"a\\\\b\"");
+        assert_eq!(toml_string("a\nb\r\tc"), "\"a\\nb\\r\\tc\"");
+    }
+
+    #[test]
+    fn toml_string_escapes_control_chars_as_unicode() {
+        // Control-символы < 0x20 (кроме \n \r \t) — как \uXXXX (R6).
+        assert_eq!(toml_string("\u{0}"), "\"\\u0000\"");
+        assert_eq!(toml_string("\u{1F}"), "\"\\u001F\"");
+        assert_eq!(toml_string("a\u{7}b"), "\"a\\u0007b\"");
+        // 0x20 и выше не экранируются.
+        assert_eq!(toml_string(" "), "\" \"");
+    }
+
+    #[test]
+    fn write_config_backs_up_existing_and_leaves_no_tmp() {
+        let dir =
+            std::env::temp_dir().join(format!("mailnotify-onboard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        let bak = dir.join("config.toml.bak");
+        let tmp = config.with_extension("toml.tmp");
+        let _ = std::fs::remove_file(&config);
+        let _ = std::fs::remove_file(&bak);
+
+        // Существующий конфиг — бэкап со СТАРЫМ содержимым, новый конфиг
+        // записан, остаточного tmp нет (атомарная запись).
+        std::fs::write(&config, "старый конфиг\n").unwrap();
+        write_config(&config, &answers()).unwrap();
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "старый конфиг\n");
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("bot_token = \"123:ABC\""));
+        assert!(!tmp.exists());
+
+        // Путь провала: tmp занят каталогом — open падает, write_config
+        // возвращает ошибку (конфиг не перезаписан).
+        std::fs::create_dir(&tmp).unwrap();
+        let err = write_config(&config, &answers()).unwrap_err();
+        assert!(err.to_string().contains("временный конфиг"));
+        std::fs::remove_dir(&tmp).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

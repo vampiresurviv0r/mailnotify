@@ -580,7 +580,7 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` или удалите plist (см.
   (`~/.local/state/mailnotify/mailnotify.log`); на macOS — от
   `~/Library/Application Support/mailnotify/mailnotify.log`. Под systemd
   смотрите также журнал юнита: `journalctl --user -u mailnotify -f`. Лог
-  содержит PII (см. «Ограничения») и не ротируется.
+  содержит PII (см. «Ограничения») и ротируется при старте демона (порог 5 МБ, два архива лог.1/лог.2).
 - **Linux: демон не запускается под systemd.** Проверьте: (1) запускался ли
   `mailnotify onboard` в терминале — мастер интерактивный, под systemd он
   вернёт ошибку «нет TTY» (конфиг должен быть создан заранее);
@@ -612,7 +612,7 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` или удалите plist (см.
   поддерживается — при блокировке откройте прямой доступ.
 - **Telegram заблокирован в вашей стране.** Если `api.telegram.org`
   недоступен из вашей сети (например, Telegram заблокирован в России),
-  уведомления до бота не дойдут: демон сделает до 3 попыток с паузами,
+  уведомления до бота не дойдут: демон сделает до 3 попыток с паузами (при устойчивом 429 — до 5),
   запишет ошибку в лог и пойдёт дальше. Письмо останется непрочитанным на
   сервере (в почтовом клиенте оно будет видно), но повторно уведомление о
   нём не придёт — прогресс чтения уже сдвинут. Обходной путь: запустите
@@ -645,7 +645,8 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` или удалите plist (см.
   аккаунты с включённым basic auth — да). При выборе Outlook демон печатает
   предупреждение.
 - **PII в логах и в чате.** Лог содержит отправителей и темы писем и
-  **не ротируется** — защитите файл подходящими правами доступа. Кроме того,
+  **ротируется при старте демона** (порог 5 МБ, два архива лог.1/лог.2).
+  Кроме того,
   превью письма (~300 символов текста по умолчанию) уходит в чат бота: при
   ошибочной привязке (см. предупреждение про `chat_id` выше) это утечка PII в
   чат третьего лица.
@@ -1308,7 +1309,7 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove the plist (see
   macOS — from `~/Library/Application Support/mailnotify/mailnotify.log`.
   Under systemd also watch the unit journal:
   `journalctl --user -u mailnotify -f`. The log contains PII (see
-  "Limitations") and is not rotated.
+  "Limitations"); it is rotated at daemon start (5 MB threshold, two archives log.1/log.2).
 - **Linux: the daemon does not start under systemd.** Check: (1) whether
   `mailnotify onboard` was ever run in a terminal — the wizard is
   interactive and under systemd returns a "no TTY" error (the config must be
@@ -1343,7 +1344,7 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove the plist (see
 - **Telegram is blocked in your country.** If `api.telegram.org` is
   unreachable from your network (e.g. Telegram is blocked in Russia),
   notifications will not reach the bot: the daemon retries up to 3 times
-  with pauses, logs the error and moves on. The mail stays unread on the
+  with pauses (up to 5 on sustained 429), logs the error and moves on. The mail stays unread on the
   server (visible in your mail client), but it will not be re-notified —
   the read progress has already advanced. Workaround: run the daemon
   through a local proxy — set the `HTTPS_PROXY` environment variable
@@ -1377,7 +1378,7 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove the plist (see
   with basic auth enabled — yes). The daemon prints a warning when Outlook is
   chosen.
 - **PII in logs and in chat.** The log contains senders and mail subjects and
-  is **not rotated** — protect the file with appropriate permissions.
+  is **rotated at daemon start** (5 MB threshold, two archives log.1/log.2).
   Besides, the mail preview (~300 chars of text by default) goes to the bot
   chat: with a wrong binding (see the `chat_id` warning above) this is a PII
   leak into a third party's chat.

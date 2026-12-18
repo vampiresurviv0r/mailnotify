@@ -407,7 +407,7 @@ fn check_new_mail(
 ) -> Result<()> {
     let mailbox_name = display_name(cfg);
     let current_last_uid = last_uid.unwrap_or(0);
-    let search_from = current_last_uid.saturating_add(1).max(1);
+    let search_from = search_from(current_last_uid);
 
     let found_uids: HashSet<imap::types::Uid> = session
         .uid_search(&format!("UID {}:*", search_from))
@@ -614,8 +614,37 @@ fn persist_state(
     if let Some(uid) = last_uid {
         let current = (uid, uidvalidity);
         if saved.as_ref() != Some(&current) {
-            state.set(key, uid, uidvalidity);
-            *saved = Some(current);
+            // saved двигаем только при успешной записи на диск: при ошибке
+            // следующий вызов повторит попытку (окно best-effort закрыто).
+            if state.set(key, uid, uidvalidity) {
+                *saved = Some(current);
+            }
         }
+    }
+}
+
+/// Стартовый UID для UID SEARCH: следующий после последнего обработанного
+/// (0 при первом запуске). Saturating: при u32::MAX повторный поиск всё равно
+/// невозможнен, но и паники не будет.
+fn search_from(last_uid: u32) -> u32 {
+    last_uid.saturating_add(1).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_from;
+
+    #[test]
+    fn search_from_first_run_and_normal() {
+        // Первый запуск (последнего UID нет — на входе 0): ищем с UID 1.
+        assert_eq!(search_from(0), 1);
+        // Обычный случай: следующий после последнего обработанного.
+        assert_eq!(search_from(42), 43);
+    }
+
+    #[test]
+    fn search_from_u32_max_saturates() {
+        // u32::MAX: saturating_add не паникует, поиск остаётся в диапазоне.
+        assert_eq!(search_from(u32::MAX), u32::MAX);
     }
 }
