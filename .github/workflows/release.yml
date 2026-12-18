@@ -532,8 +532,9 @@ jobs:
             используется только для IMAP-TLS (Telegram — rustls); glibc-
             сборки используют системный OpenSSL дистрибутива.
           - Windows on ARM: нативная сборка arm64 — `mailnotify_<версия>_windows-arm64.zip`
-            (бинарь + install-autostart.ps1 + документация); x64-инсталлятор
-            тоже работает через эмуляцию Prism.
+            (бинарь + install-autostart.ps1 + документация) и ARM64-инсталлятор
+            `mailnotify-setup-<версия>-arm64.exe` (публикуется вручную мейнтейнером);
+            x64-инсталлятор тоже работает через эмуляцию Prism.
           - macOS `tar.gz` (arm64 и x86_64): бинарь, документация, LaunchAgent plist.
             Сначала один раз запустите `mailnotify onboard` в терминале (у launchd нет TTY),
             затем поставьте plist в `~/Library/LaunchAgents/` и поднимите агента:
@@ -577,8 +578,9 @@ jobs:
             the musl binary is used only for IMAP-TLS (Telegram — rustls);
             the glibc builds use the distribution's system OpenSSL.
           - Windows on ARM: native arm64 build — `mailnotify_<version>_windows-arm64.zip`
-            (binary + install-autostart.ps1 + docs); the x64 installer also
-            runs via Prism emulation.
+            (binary + install-autostart.ps1 + docs) and the ARM64 installer
+            `mailnotify-setup-<version>-arm64.exe` (published manually by the
+            maintainer); the x64 installer also runs via Prism emulation.
           - macOS `tar.gz` (arm64 and x86_64): binary + docs + LaunchAgent plist.
             Run `mailnotify onboard` once in a terminal (launchd has no TTY), then
             install the plist to `~/Library/LaunchAgents/` and load the agent:

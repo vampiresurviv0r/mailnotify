@@ -128,13 +128,15 @@ state-файл и логи при установке и удалении НЕ т
 > показать «Система защитила ваш ПК… Неизвестный издатель» — нажмите
 > «Подробнее» → «Выполнить в любом случае».
 
-> **Windows on ARM.** Инсталлятор — x64: на ARM Windows он работает через
-> эмуляцию Prism. Для нативной работы скачайте из GitHub Releases архив
+> **Windows on ARM.** Есть нативный ARM64-инсталлятор
+> `mailnotify-setup-<версия>-arm64.exe` (в GitHub Releases, публикуется
+> вручную мейнтейнером); x64-инсталлятор на ARM Windows тоже работает —
+> через эмуляцию Prism. Переносимый вариант — архив
 > `mailnotify_<версия>_windows-arm64.zip` (бинарь + документация +
 > install-autostart.ps1): распакуйте в любой каталог и запустите
 > `mailnotify.exe` — при первом запуске (если `config.toml` ещё нет рядом
-> с исполняемым файлом) откроется мастер настройки. Автозапуск настраивается
-> скриптом `install-autostart.ps1` из архива (см. «Автозапуск»).
+> с исполняемым файлом) откроется мастер настройки. Автозапуск в zip-варианте
+> настраивается скриптом `install-autostart.ps1` из архива (см. «Автозапуск»).
 
 #### Установка на Linux (.deb / tar.gz)
 
@@ -678,8 +680,9 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` или удалите plist (см.
   (x86_64 + arm64, `*_linux-*-musl.tar.gz`): без рантайм-зависимостей,
   работают на любом Linux, включая Alpine. macOS-сборки (arm64 + кросс-сборка
   x86_64) делаются в CI на macos-latest. Windows: нативный arm64 — zip-архив
-  в Releases (бинарь + install-autostart.ps1 + документация); x64-инсталлятор
-  тоже в Releases (публикуется вручную мейнтейнером). Для Arch Linux —
+  в Releases (бинарь + install-autostart.ps1 + документация) и ARM64-инсталлятор
+  (публикуется вручную мейнтейнером); x64-инсталлятор тоже в Releases
+  (публикуется вручную мейнтейнером). Для Arch Linux —
   PKGBUILD (`packaging/arch/PKGBUILD`) или сборка из исходников (см.
   «Arch Linux и дистрибутивы на его базе»). BSD (FreeBSD/OpenBSD/NetBSD) —
   только исходники: BSD-раннеров в CI нет, BSD-бинарников в релизе нет
@@ -847,13 +850,15 @@ state file and logs are NOT touched during install/uninstall.
 > "Windows protected your PC… Unknown publisher" — click "More info" →
 > "Run anyway".
 
-> **Windows on ARM.** The installer is x64: on ARM Windows it runs via Prism
-> emulation. For native operation, download the archive
-> `mailnotify_<version>_windows-arm64.zip` from GitHub Releases (binary +
-> docs + install-autostart.ps1): extract it anywhere and run
+> **Windows on ARM.** There is a native ARM64 installer
+> `mailnotify-setup-<version>-arm64.exe` (in GitHub Releases, published
+> manually by the maintainer); the x64 installer also works on ARM Windows —
+> via Prism emulation. The portable option is the archive
+> `mailnotify_<version>_windows-arm64.zip` (binary + docs +
+> install-autostart.ps1): extract it anywhere and run
 > `mailnotify.exe` — on the first launch (if there is no `config.toml` next
-> to the executable yet) the setup wizard opens. Autostart is set up with
-> the `install-autostart.ps1` script from the archive (see "Autostart").
+> to the executable yet) the setup wizard opens. In the zip variant autostart
+> is set up with the `install-autostart.ps1` script from the archive (see "Autostart").
 
 #### Install on Linux (.deb / tar.gz)
 
@@ -1406,8 +1411,9 @@ gui/$(id -u)/dev.vampiresurviv0r.mailnotify` or remove the plist (see
   (x86_64 + arm64, `*_linux-*-musl.tar.gz`): no runtime dependencies, they
   run on any Linux including Alpine. macOS builds (arm64 + cross-built
   x86_64) are produced in CI on macos-latest. Windows: native arm64 — a zip
-  archive in Releases (binary + install-autostart.ps1 + docs); the x64
-  installer is also in Releases (published manually by the maintainer). For
+  archive in Releases (binary + install-autostart.ps1 + docs) and an ARM64
+  installer (published manually by the maintainer); the x64 installer is also
+  in Releases (published manually by the maintainer). For
   Arch Linux — PKGBUILD (`packaging/arch/PKGBUILD`) or build from source
   (see "Arch Linux and distributions based on it"). BSD (FreeBSD/OpenBSD/
   NetBSD) — source only: there are no BSD runners in CI, so there are no
