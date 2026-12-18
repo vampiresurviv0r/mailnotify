@@ -243,13 +243,18 @@ jobs:
               cargo build --release --locked --target x86_64-unknown-linux-musl
               # Проверка статичности: вывод file() — в лог (диагностика первого
               # прогона), при несовпадении — аннотация ::error с содержимым.
+              # x86_64-musl по умолчанию static-PIE — file пишет «static-pie
+              # linked»; aarch64-musl — не-PIE статик («statically linked»);
+              обе формулировки = отсутствие динамических зависимостей.
+              # Динамический бинарь дал бы «dynamically linked, interpreter
+              # ...» и по-прежнему уронил бы джобу.
               # ldd как проверка НЕ используется — на статик-бинаре он печатает
               # "not a dynamic executable" и возвращает ненулевой код.
               bin="target/x86_64-unknown-linux-musl/release/mailnotify"
               file_out=$(file "$bin" 2>&1) || true
               echo "file: $file_out"
               case "$file_out" in
-                *"statically linked"*) : ;;
+                *"statically linked"*|*"static-pie linked"*) : ;;
                 *) echo "::error file=.github/workflows/release.yml::assert статичности провалился — file(): $file_out"; exit 1 ;;
               esac
               ls -lh "$bin"
@@ -322,13 +327,18 @@ jobs:
               cargo build --release --locked --target aarch64-unknown-linux-musl
               # Проверка статичности: вывод file() — в лог (диагностика первого
               # прогона), при несовпадении — аннотация ::error с содержимым.
+              # x86_64-musl по умолчанию static-PIE — file пишет «static-pie
+              # linked»; aarch64-musl — не-PIE статик («statically linked»);
+              обе формулировки = отсутствие динамических зависимостей.
+              # Динамический бинарь дал бы «dynamically linked, interpreter
+              # ...» и по-прежнему уронил бы джобу.
               # ldd как проверка НЕ используется — на статик-бинаре он печатает
               # "not a dynamic executable" и возвращает ненулевой код.
               bin="target/aarch64-unknown-linux-musl/release/mailnotify"
               file_out=$(file "$bin" 2>&1) || true
               echo "file: $file_out"
               case "$file_out" in
-                *"statically linked"*) : ;;
+                *"statically linked"*|*"static-pie linked"*) : ;;
                 *) echo "::error file=.github/workflows/release.yml::assert статичности провалился — file(): $file_out"; exit 1 ;;
               esac
               ls -lh "$bin"
