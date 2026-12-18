@@ -1,6 +1,6 @@
 [package]
 name = "mailnotify"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2021"
 # MSRV: максимум rust-version закреплённых зависимостей (darling 0.24/icu_* 2.4/
 # encoding_rs 0.8.44 — 1.88; tokio 1.54 и mailparse/html2text — 1.85;
@@ -62,7 +62,7 @@ copyright = "2026, vampire survivor <vampiresurviv0r@users.noreply.github.com>"
 depends = "libssl3 | libssl3t64"
 section = "mail"
 priority = "optional"
-# Дефолтная revision у cargo-deb — «1» (файл стал бы mailnotify_0.9.0-1_amd64.deb);
+# Дефолтная revision у cargo-deb — «1» (файл стал бы mailnotify_1.0.0-1_amd64.deb);
 # пустая строка пропускает revision → имя совпадает с README и glob'ом в CI
 # (см. manifest_version_string в исходниках cargo-deb: Some("") — без дефиса).
 revision = ""

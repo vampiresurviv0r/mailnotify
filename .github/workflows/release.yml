@@ -541,6 +541,8 @@ jobs:
             <путь>`; Windows — в инсталляторе есть галочка автозапуска.
 
           **Полезно знать**
+          - Версия 1.0 — финальная: демон стал экономнее к памяти — потоки
+            наблюдения и буферы урезаны под фактическую нагрузку.
           - Конфиг, состояние и лог лежат в домашней папке (`~/.config/mailnotify`
             на Linux, `~/Library/Application Support/mailnotify` на macOS). Лог
             ротируется при достижении 5 МБ (хранит два архива).
@@ -578,6 +580,8 @@ jobs:
             <path>`; Windows — the installer has an autostart checkbox.
 
           **Good to know**
+          - Version 1.0 is the final release: the daemon uses less memory —
+            watcher threads and buffers are trimmed to the actual load.
           - Config, state and log live in your home folder (`~/.config/mailnotify`
             on Linux, `~/Library/Application Support/mailnotify` on macOS). The
             log rotates at 5 MB (keeps two archives).

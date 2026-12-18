@@ -15,15 +15,15 @@
 #  2. distinfo — хеши distfiles сгенерируйте инструментарием pkgsrc
 #     (см. pkgsrc guide); плейсхолдер лежит рядом, хеши вручную не
 #     выдумывать.
-#  3. Fetch/каталог: GitHub-архив тега v0.9.0 — GitHub/codeload срезает
-#     ведущий v (имя distfile/каталога архива — mailnotify-0.9.0; в
+#  3. Fetch/каталог: GitHub-архив тега v1.0.0 — GitHub/codeload срезает
+#     ведущий v (имя distfile/каталога архива — mailnotify-1.0.0; в
 #     GITHUB_TAG тег передаётся с v); проверьте `bmake extract` и полную
 #     сборку `bmake` (bmake).
 #  4. MSRV: если в вашей ветке pkgsrc используется RUST_REQ — поставьте
 #     значение из rust-version в Cargo.toml (1.88.0).
 #  5. Полный прогон: `bmake` + `bmake package install`.
 
-DISTNAME=	mailnotify-0.9.0
+DISTNAME=	mailnotify-1.0.0
 CATEGORIES=	mail
 
 MASTER_SITES=	${MASTER_SITE_GITHUB:=vampiresurviv0r/}

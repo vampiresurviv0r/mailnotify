@@ -58,7 +58,11 @@ const CHAT_RESOLVE_MAX_DELAY: Duration = Duration::from_secs(300);
 /// был выключен) не привязываем — логируем warn и ждём следующего.
 const CHAT_FRESHNESS_WINDOW: Duration = Duration::from_secs(600);
 
-#[tokio::main(flavor = "multi_thread")]
+// Два воркера вместо дефолтных num_CPUs (на машине пользователя 8, у каждого
+// стек 2 МБ): у демона ровно одна длительная асинхронная задача (run_send_loop)
+// плюс ожидание сигнала; внутри — только reqwest-запросы, таймауты и короткие
+// файловые записи (logging/state), дополнительных воркеров не нужно.
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     // Как можно раньше: переводим консоль в UTF-8, чтобы даже вывод --help
     // не превратился в кашу на консолях с не-UTF8 кодовой страницей.

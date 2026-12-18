@@ -61,6 +61,14 @@ const PREVIEW_FETCH_LIMIT: usize = 256_000;
 /// Защита от DoS: враждебное огромное multipart-письмо не выкачивается целиком.
 const MAX_FULL_FETCH: u64 = 5_000_000;
 
+/// Стек потока IMAP-воркера. Поток делает только блокирующий IMAP-I/O,
+/// форматирование строк и фетчи с буферами в куче ([`PREVIEW_FETCH_LIMIT`]
+/// 256 КБ, [`MAX_FULL_FETCH`] 5 МБ — это heap, не стек). 512 КБ — компромисс:
+/// рез против дефолтных 1–2 МБ ОС, но с запасом на рекурсивный разбор
+/// mailparse (вложенный multipart — рекурсия на десятки байт на уровень;
+/// стек-оверфлоу catch_unwind НЕ ловит — это abort демона).
+const IMAP_THREAD_STACK: usize = 512 * 1024;
+
 /// Пометка обрезанного превью (письмо не удалось дочитать безопасно).
 const TRUNCATED_NOTE: &str = " […обрезано]";
 /// Пометка для письма, превью которого не удалось получить безопасно.
@@ -105,6 +113,7 @@ pub fn spawn_worker(
     let state_key = StateStore::key(&cfg.host, &cfg.username, &cfg.folder);
     thread::Builder::new()
         .name(format!("imap-{mailbox_name}"))
+        .stack_size(IMAP_THREAD_STACK)
         .spawn(move || {
             // Состояние дедупликации: восстанавливаем из файла состояния.
             // None — «last_uid ещё не сохранён»: старые письма молча

@@ -21,6 +21,16 @@ pub const MAX_FROM_LEN: usize = 300;
 /// Ширина переноса строк при конвертации HTML в текст.
 const HTML_WIDTH: usize = 100;
 
+/// Ограничитель глубины вложенности MIME: если строк, начинающихся с «--»
+/// (кандидаты границ), больше этого числа — не парсим вовсе, сразу фолбэк
+/// «всё содержимое — простой текст» (он рекурсии не имеет). 1024 — на
+/// порядки больше реальных писем; при ~100 байт кадра рекурсии это ~100 КБ
+/// стека — с запасом влезает в стек IMAP-воркера (IMAP_THREAD_STACK =
+/// 512 КБ в imap_mail.rs). Без ограничителя бюджет MAX_FULL_FETCH = 5 МБ
+/// допускал бы ~10⁴–10⁵ уровней, а стек-оверфлоу catch_unwind не ловит —
+/// это abort всего демона.
+const MAX_MIME_DEPTH: usize = 1024;
+
 /// Готовые поля уведомления.
 pub struct MailPreview {
     /// Сырое значение заголовка From (для фильтра отправителей).
@@ -47,7 +57,15 @@ pub struct MailPreview {
 /// Функция не падает: если письмо не удаётся разобрать,
 /// его байсы трактуются как обычный текст.
 pub fn extract(raw: &[u8], preview_chars: usize) -> MailPreview {
-    let Ok(msg) = parse_mail(raw) else {
+    // Ограничитель глубины ДО разбора (MAX_MIME_DEPTH): при >1024
+    // строках-границах не парсим — сразу фолбэк «всё содержимое — простой
+    // текст» (рекурсии не имеет). Семантика фолбэка (parsed=false) не
+    // меняется.
+    let msg = match count_boundary_lines(raw) {
+        n if n > MAX_MIME_DEPTH => None,
+        _ => parse_mail(raw).ok(),
+    };
+    let Some(msg) = msg else {
         // Запасной путь: считаем всё содержимое простым текстом.
         let text = normalize_whitespace(&String::from_utf8_lossy(raw));
         let text = if text.is_empty() {
@@ -99,25 +117,72 @@ pub fn extract(raw: &[u8], preview_chars: usize) -> MailPreview {
 /// с «From:» (имя заголовка нечувствительно к регистру, RFC 5322), в
 /// заголовочной части — до первой пустой строки. Свёрнутые строки-продолжения
 /// не разворачиваем: для фильтра достаточно первой строки значения.
+///
+/// Скан идёт по байтам напрямую: полная копия входа (до 5 МБ) не делается,
+/// String::from_utf8_lossy применяется только к найденному значению.
 fn raw_from_header(raw: &[u8]) -> Option<String> {
-    for line in String::from_utf8_lossy(raw).lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            // Пустая строка — конец заголовочной части, заголовков больше нет.
+    let mut rest = raw;
+    loop {
+        // Граница строки — '\n' (та же разбивка, что у str::lines; хвостовый
+        // '\r' у \r\n срезаем отдельно).
+        let (line, tail) = match rest.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[] as &[u8]),
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // Пустая (или состоящая из ASCII-пробелов: пробел/таб/\v/\f) строка —
+        // конец заголовочной части, заголовков больше нет (прежняя логика
+        // trim_end + is_empty; предикат is_header_blank_byte). Уникод-
+        // пробельная строка (напр. из одного NBSP) тут не считается пустой —
+        // принятое расхождение: экзотика.
+        if line.iter().copied().all(is_header_blank_byte) {
             return None;
         }
-        // get(..5) — срез по границе символа: «From:» — ASCII, но строка
-        // может начинаться с многобайтового символа.
-        if let Some(prefix) = line.get(..5) {
-            if prefix.eq_ignore_ascii_case("From:") {
-                let value = line[5..].trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
+        // «From:» — ASCII; сравниваем первые 5 байт без учёта регистра.
+        // Короткие строки отсекает len-проверка: паника на срезе была бы
+        // ошибкой сессии → переподключением.
+        if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"From:") {
+            // Значение может содержать не-UTF8 — lossy только на нём (малый
+            // срез, не весь raw); трим — Unicode, как у прежнего str::trim.
+            let value = String::from_utf8_lossy(&line[5..]);
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
             }
+            // Пустое значение — не остановка: продолжаем поиск дальше.
         }
+        if tail.is_empty() {
+            return None;
+        }
+        rest = tail;
     }
-    None
+}
+
+/// Байт — «пробел» в смысле прежнего trim_end заголовочной строки: пробел,
+/// табуляция, \n, \v, \f, \r (0x0A/0x0D после сплита по '\n' и среза
+/// хвостового '\r' в строке не встретятся, но включены для полноты).
+fn is_header_blank_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0B' | b'\x0C' | b'\r')
+}
+
+/// Число строк, начинающихся с «--» (кандидаты границ MIME): O(n)-скан по
+/// байтам без аллокаций. Используется ограничителем глубины в extract.
+fn count_boundary_lines(raw: &[u8]) -> usize {
+    let mut count = 0;
+    let mut rest = raw;
+    loop {
+        let (line, tail) = match rest.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[] as &[u8]),
+        };
+        if line.starts_with(b"--") {
+            count += 1;
+        }
+        if tail.is_empty() {
+            return count;
+        }
+        rest = tail;
+    }
 }
 
 /// Уместилась ли MIME-структура письма целиком в переданные данные.
@@ -547,5 +612,112 @@ mod tests {
         // Короткий текст — без изменений; max_chars=0 → одно многоточие.
         assert_eq!(sanitize_field("short", MAX_FROM_LEN), "short");
         assert_eq!(sanitize_field("abc", 0), "…");
+    }
+
+    #[test]
+    fn raw_from_header_case_insensitive() {
+        // Имя заголовка нечувствительно к регистру (RFC 5322).
+        assert_eq!(
+            raw_from_header(b"fRoM: Ivan <i@example.com>\r\n\r\nbody"),
+            Some("Ivan <i@example.com>".to_string())
+        );
+        assert_eq!(raw_from_header(b"FROM: a@b.c\r\n"), Some("a@b.c".to_string()));
+    }
+
+    #[test]
+    fn raw_from_header_stops_at_blank_lines() {
+        // Пустая CRLF-строка — конец заголовков: «From:» после неё не ищем.
+        assert_eq!(raw_from_header(b"Subject: x\r\n\r\nFrom: a@b.c\r\n"), None);
+        // Строка из ASCII-пробелов/табов — тоже конец заголовков.
+        assert_eq!(raw_from_header(b"Subject: x\r\n   \t \r\nFrom: a@b.c\r\n"), None);
+        // Одиночный «\r» в конце raw без «\n»: скан не падает, «From:» до
+        // него нет — заголовочная часть завершена (None).
+        assert_eq!(raw_from_header(b"Subject: x\r"), None);
+    }
+
+    #[test]
+    fn raw_from_header_no_unfolding() {
+        // Свёрнутая строка-продолжение не матчится: совпадение только с
+        // начала линии (без trim_start).
+        assert_eq!(
+            raw_from_header(b"Subject: x\r\n  More\r\nFrom: a@b.c\r\n"),
+            Some("a@b.c".to_string())
+        );
+    }
+
+    #[test]
+    fn raw_from_header_short_lines_no_panic() {
+        // Строки короче 5 байт — без паники (паника = ошибка сессии).
+        assert_eq!(raw_from_header(b"Fr\r\nom\r\n\r\n"), None);
+        assert_eq!(raw_from_header(b"Fro\r\nFrom: x@y.z\r\n"), Some("x@y.z".to_string()));
+    }
+
+    #[test]
+    fn raw_from_header_empty_value_continues() {
+        // «From:» с пустым значением — не остановка: находим вторую строку.
+        assert_eq!(
+            raw_from_header(b"From:\r\nFrom: second@x.y\r\n\r\n"),
+            Some("second@x.y".to_string())
+        );
+        // Только пустое значение на всём входе — None.
+        assert_eq!(raw_from_header(b"From:   \r\n\r\n"), None);
+    }
+
+    #[test]
+    fn raw_from_header_lf_only() {
+        // Чистые «\n» без «\r» — разбивка та же.
+        assert_eq!(
+            raw_from_header(b"From: a@b.c\nSubject: x\n\nbody\n"),
+            Some("a@b.c".to_string())
+        );
+        assert_eq!(raw_from_header(b"From: a@b.c\n\n"), Some("a@b.c".to_string()));
+        // «From:» в последней строке БЕЗ хвостового перевода строки.
+        assert_eq!(raw_from_header(b"From: x"), Some("x".to_string()));
+    }
+
+    #[test]
+    fn raw_from_header_lossy_value() {
+        // Не-UTF8 байт в значении заменяется на U+FFFD; lossy — только на
+        // значении, не на всём входе.
+        assert_eq!(raw_from_header(b"From: \xFF x\r\n"), Some("\u{FFFD} x".to_string()));
+    }
+
+    #[test]
+    fn deeply_nested_multipart_does_not_panic() {
+        // ~200 уровней вложенного multipart (границы генерируем циклом):
+        // рекурсивный разбор mailparse не должен ни паниковать, ни
+        // переполнить стек; структура определяется как полная.
+        const DEPTH: usize = 200;
+        // Заголовки верхнего уровня обязательны: без них первая строка raw —
+        // граница без «:», ошибка разбора mailparse → фолбэк и ложные ассерты.
+        let mut raw = String::from("From: a@b.c\r\n\r\n");
+        for level in 0..DEPTH {
+            raw.push_str(&format!(
+                "--b{level}\r\nContent-Type: multipart/mixed; boundary=b{}\r\n\r\n",
+                level + 1
+            ));
+        }
+        // Самая внутренняя часть — текст.
+        raw.push_str("--b200\r\nContent-Type: text/plain\r\n\r\nГлубокое тело\r\n");
+        // Закрытие всех уровней в обратном порядке.
+        for level in (0..DEPTH).rev() {
+            raw.push_str(&format!("--b{level}--\r\n"));
+        }
+        let preview = extract(raw.as_bytes(), 300);
+        assert!(preview.parsed);
+        assert!(preview.structure_complete);
+    }
+
+    #[test]
+    fn deep_boundary_count_goes_to_fallback() {
+        // >1024 строк-границ «--x»: ограничитель глубины (MAX_MIME_DEPTH)
+        // не даёт парсить — фолбэк «всё содержимое — простой текст»
+        // (parsed=false), без рекурсии и паники.
+        let mut raw = String::from("From: a@b.c\r\n\r\n");
+        for _ in 0..1100 {
+            raw.push_str("--x\r\n");
+        }
+        let preview = extract(raw.as_bytes(), 300);
+        assert!(!preview.parsed);
     }
 }

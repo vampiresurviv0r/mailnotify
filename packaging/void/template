@@ -23,7 +23,7 @@
 
 # Template file for 'mailnotify'
 pkgname=mailnotify
-version=0.9.0
+version=1.0.0
 revision=1
 short_desc="Any-mail-to-Telegram-bot connector: IMAP daemon with notifications"
 maintainer="vampiresurviv0r <vampiresurviv0r@users.noreply.github.com>"

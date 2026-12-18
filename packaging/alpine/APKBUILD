@@ -37,7 +37,7 @@
 #    `abuild checksum`; для MR в aports — только реальные суммы.
 
 pkgname=mailnotify
-pkgver=0.9.0
+pkgver=1.0.0
 pkgrel=0
 pkgdesc="Open-source 'any mail to Telegram bot' connector: IMAP daemon"
 url="https://github.com/vampiresurviv0r/mailnotify"
@@ -69,7 +69,7 @@ source="mailnotify-$pkgver.tar.gz::https://github.com/vampiresurviv0r/mailnotify
 # TODO: `abuild checksum` заполнит реальные суммы (плейсхолдер — для
 # локальной сборки; для MR в aports — только реальные).
 sha512sums="
-000000000000000000000000000000000000000000000000000000000000000000000000000000000  mailnotify-0.9.0.tar.gz
+000000000000000000000000000000000000000000000000000000000000000000000000000000000  mailnotify-1.0.0.tar.gz
 "
 builddir="$srcdir/mailnotify-$pkgver"
 
