@@ -164,7 +164,7 @@ Ubuntu 22.04+/Debian 12+ arm64, системный OpenSSL (`libssl3`).
 **.deb** (рекомендуется):
 
 ```
-sudo apt install ./mailnotify_0.8.0_amd64.deb
+sudo apt install ./mailnotify_0.9.0_amd64.deb
 ```
 
 Пакет ставит `/usr/bin/mailnotify`, systemd user-unit
@@ -177,7 +177,7 @@ sudo apt install ./mailnotify_0.8.0_amd64.deb
 `lib/systemd/user/mailnotify.service`:
 
 ```
-tar -xzf mailnotify_0.8.0_linux-x86_64.tar.gz
+tar -xzf mailnotify_0.9.0_linux-x86_64.tar.gz
 # бинарь — в каталог из PATH (например ~/.local/bin):
 install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
 # (или системно: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
@@ -224,7 +224,7 @@ https://github.com/vampiresurviv0r/mailnotify/releases/latest. Архитект�
 
 ```
 # распакуйте tar.gz своей архитектуры (например arm64):
-tar -xzf mailnotify_0.8.0_macos-arm64.tar.gz
+tar -xzf mailnotify_0.9.0_macos-arm64.tar.gz
 # бинарь — в каталог из PATH (на Apple Silicon запись в /usr/local/bin
 # обычно требует sudo):
 sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify
@@ -406,7 +406,7 @@ openssl-sys); у статических musl-сборок рантайм-зав�
    mailnotify default`). Автозапуск — openrc/runit-скрипты из `packaging/`
    (пункты 1-2 выше). Замечание: glibc tar.gz из Releases на Alpine (musl)
    нативно не работают.
-6. **Gentoo**: скелет ebuild `packaging/gentoo/mailnotify-0.8.0.ebuild` —
+6. **Gentoo**: скелет ebuild `packaging/gentoo/mailnotify-0.9.0.ebuild` —
    файл кладётся в свой overlay (пример категории — app-misc), затем
    `emerge app-misc/mailnotify`. Требования: dev-lang/rust ≥ 1.88 (MSRV
    проекта; rust в Gentoo слотуется по версии), системный OpenSSL. Init —
@@ -713,7 +713,7 @@ packaging/runit/ — runit-скрипты сервиса (run + log/run; Void/Al
 packaging/dinit/mailnotify — файл сервиса dinit
 packaging/void/template — скелет xbps-src-шаблона (Void Linux)
 packaging/alpine/APKBUILD — скелет APKBUILD (Alpine, сборка из исходников)
-packaging/gentoo/mailnotify-0.8.0.ebuild — скелет ebuild (Gentoo, overlay)
+packaging/gentoo/mailnotify-0.9.0.ebuild — скелет ebuild (Gentoo, overlay)
 ```
 
 ### Тесты
@@ -888,7 +888,7 @@ tar.gz (commands below); OpenSSL is rebuilt with every release.
 **.deb** (recommended):
 
 ```
-sudo apt install ./mailnotify_0.8.0_amd64.deb
+sudo apt install ./mailnotify_0.9.0_amd64.deb
 ```
 
 The package installs `/usr/bin/mailnotify`, the systemd user-unit
@@ -901,7 +901,7 @@ The package installs `/usr/bin/mailnotify`, the systemd user-unit
 `lib/systemd/user/mailnotify.service`:
 
 ```
-tar -xzf mailnotify_0.8.0_linux-x86_64.tar.gz
+tar -xzf mailnotify_0.9.0_linux-x86_64.tar.gz
 # binary — into a directory in PATH (e.g. ~/.local/bin):
 install -Dm755 mailnotify/bin/mailnotify ~/.local/bin/mailnotify
 # (or system-wide: sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify)
@@ -948,7 +948,7 @@ architecture with `uname -m` (`arm64` — Apple Silicon, `x86_64` — Intel).
 
 ```
 # extract the tar.gz for your architecture (e.g. arm64):
-tar -xzf mailnotify_0.8.0_macos-arm64.tar.gz
+tar -xzf mailnotify_0.9.0_macos-arm64.tar.gz
 # binary — into a directory in PATH (on Apple Silicon writing to
 # /usr/local/bin usually requires sudo):
 sudo install -Dm755 mailnotify/bin/mailnotify /usr/local/bin/mailnotify
@@ -1134,7 +1134,7 @@ bit (Windows) — after copying run `chmod 755`.
    `rc-update add mailnotify default`). Autostart — the openrc/runit
    scripts from `packaging/` (items 1-2 above). Note: the glibc tar.gz from
    Releases do not work natively on Alpine (musl).
-6. **Gentoo**: the ebuild skeleton `packaging/gentoo/mailnotify-0.8.0.ebuild`
+6. **Gentoo**: the ebuild skeleton `packaging/gentoo/mailnotify-0.9.0.ebuild`
    — the file goes into your own overlay (example category — app-misc), then
    `emerge app-misc/mailnotify`. Requirements: dev-lang/rust ≥ 1.88 (the
    project's MSRV; rust in Gentoo is slotted by version), the system
@@ -1444,7 +1444,7 @@ packaging/runit/ — runit service scripts (run + log/run; Void/Alpine/Artix)
 packaging/dinit/mailnotify — dinit service file
 packaging/void/template — xbps-src template skeleton (Void Linux)
 packaging/alpine/APKBUILD — APKBUILD skeleton (Alpine, build from source)
-packaging/gentoo/mailnotify-0.8.0.ebuild — ebuild skeleton (Gentoo, overlay)
+packaging/gentoo/mailnotify-0.9.0.ebuild — ebuild skeleton (Gentoo, overlay)
 ```
 
 ### Tests
